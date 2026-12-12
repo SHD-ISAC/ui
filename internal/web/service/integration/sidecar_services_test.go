@@ -19,6 +19,7 @@ func TestUsqueSaveRegisterRedactsSecretsAndSyncsOutbound(t *testing.T) {
 	binDir := t.TempDir()
 	t.Setenv("XUI_DB_FOLDER", dbDir)
 	t.Setenv("XUI_BIN_FOLDER", binDir)
+	t.Setenv("XRAY_LOCATION_ASSET", binDir)
 	dbtest.InitDB(t, filepath.Join(dbDir, "x-ui.db"))
 
 	origResolve := resolveUsqueBinary
@@ -135,6 +136,7 @@ func TestHeIpv6ValidationPreflightAndOutboundGuard(t *testing.T) {
 	binDir := t.TempDir()
 	t.Setenv("XUI_DB_FOLDER", dbDir)
 	t.Setenv("XUI_BIN_FOLDER", binDir)
+	t.Setenv("XRAY_LOCATION_ASSET", binDir)
 	dbtest.InitDB(t, filepath.Join(dbDir, "x-ui.db"))
 
 	origPreflight := checkHEPreflight

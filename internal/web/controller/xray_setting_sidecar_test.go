@@ -18,8 +18,10 @@ func setupSidecarControllerTest(t *testing.T) *gin.Engine {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	dbDir := t.TempDir()
+	binDir := t.TempDir()
 	t.Setenv("XUI_DB_FOLDER", dbDir)
-	t.Setenv("XUI_BIN_FOLDER", t.TempDir())
+	t.Setenv("XUI_BIN_FOLDER", binDir)
+	t.Setenv("XRAY_LOCATION_ASSET", binDir)
 	dbtest.InitDB(t, filepath.Join(dbDir, "x-ui.db"))
 	xraySvc := &service.XraySettingService{}
 	if err := xraySvc.SaveXraySetting(`{"inbounds":[],"outbounds":[{"tag":"direct","protocol":"freedom"}],"routing":{"domainStrategy":"IPIfNonMatch","rules":[]}}`); err != nil {
