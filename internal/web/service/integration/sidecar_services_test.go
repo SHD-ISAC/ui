@@ -245,3 +245,190 @@ func TestHeIpv6ValidationPreflightAndOutboundGuard(t *testing.T) {
 		t.Fatal("expected refusal when HE tag occupies outbounds[0]")
 	}
 }
+
+func TestUsqueDBBackupSyncAndRollback(t *testing.T) {
+	dbDir := t.TempDir()
+	binDir := t.TempDir()
+	t.Setenv("XUI_DB_FOLDER", dbDir)
+	t.Setenv("XUI_BIN_FOLDER", binDir)
+	t.Setenv("XRAY_LOCATION_ASSET", binDir)
+	dbtest.InitDB(t, filepath.Join(dbDir, "x-ui.db"))
+
+	origResolve := resolveUsqueBinary
+	origOneShot := runUsqueOneShot
+	t.Cleanup(func() {
+		resolveUsqueBinary = origResolve
+		runUsqueOneShot = origOneShot
+	})
+
+	fakeBin := filepath.Join(binDir, "usque")
+	resolveUsqueBinary = func(string) (string, error) { return fakeBin, nil }
+
+	cfgPath := filepath.Join(dbDir, "sidecars", "usque", "config.json")
+	runUsqueOneShot = func(_ context.Context, _ string, args []string, _ string, _ []string, _ time.Duration) (string, string, error) {
+		target := args[1]
+		sub := args[2]
+		var payload string
+		switch sub {
+		case "register":
+			payload = `{
+  "private_key": "REG_PRIVATE_KEY_SECRET",
+  "endpoint_v4": "162.159.198.1",
+  "endpoint_h2_v4": "162.159.198.1",
+  "endpoint_pub_key": "REG_ENDPOINT_PUB",
+  "id": "dev-registered",
+  "access_token": "REG_ACCESS_TOKEN_SECRET",
+  "ipv4": "172.16.0.10",
+  "ipv6": "2606:4700:110::10",
+  "future_field": "preserve-register"
+}`
+		case "enroll":
+			if _, err := os.Stat(target); err != nil {
+				return "", "", err
+			}
+			payload = `{
+  "private_key": "ENROLL_PRIVATE_KEY_SECRET",
+  "endpoint_v4": "162.159.198.2",
+  "endpoint_h2_v4": "162.159.198.2",
+  "endpoint_pub_key": "ENROLL_ENDPOINT_PUB",
+  "id": "dev-enrolled",
+  "access_token": "ENROLL_ACCESS_TOKEN_SECRET",
+  "ipv4": "172.16.0.20",
+  "ipv6": "2606:4700:110::20",
+  "future_field": "preserve-enroll"
+}`
+		}
+		return "ok", "", sidecar.WritePrivateFile(target, []byte(payload))
+	}
+
+	svc := &UsqueService{}
+	settingSvc := &service.SettingService{}
+
+	// 1. Register stores lossless raw device config (including unknown fields) in SQLite.
+	if _, err := svc.Register("", "node-a", true); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	rawDB, _ := settingSvc.GetUsque()
+	var storedReg UsqueSettings
+	if err := json.Unmarshal([]byte(rawDB), &storedReg); err != nil {
+		t.Fatalf("unmarshal stored usque settings: %v", err)
+	}
+	if !strings.Contains(storedReg.DeviceConfigRaw, `"future_field": "preserve-register"`) {
+		t.Fatalf("expected Register to persist lossless raw device config in SQLite, got %s", storedReg.DeviceConfigRaw)
+	}
+
+	// 2. Deleting disk config.json still lets Enroll rebuild from DB first and then persist updated enrolled config.
+	if err := os.Remove(cfgPath); err != nil {
+		t.Fatalf("remove disk config before Enroll: %v", err)
+	}
+	enrollView, err := svc.Enroll("node-a-renamed", true)
+	if err != nil {
+		t.Fatalf("Enroll after disk removal: %v", err)
+	}
+	if enrollView.Device.DeviceID != "dev-enrolled" || enrollView.Device.EndpointH2V4 != "162.159.198.2" {
+		t.Fatalf("unexpected enrolled view: %+v", enrollView.Device)
+	}
+	rawDBAfterEnroll, _ := settingSvc.GetUsque()
+	if !strings.Contains(rawDBAfterEnroll, "dev-enrolled") || !strings.Contains(rawDBAfterEnroll, "preserve-enroll") {
+		t.Fatalf("expected Enroll to sync updated raw config into SQLite, got %s", rawDBAfterEnroll)
+	}
+
+	// 3. Removing disk config.json and calling GetState / buildSpec reconstructs 0600 file losslessly.
+	if err := os.Remove(cfgPath); err != nil {
+		t.Fatalf("remove disk config before GetState: %v", err)
+	}
+	rebuiltView, err := svc.GetState()
+	if err != nil {
+		t.Fatalf("GetState rebuild: %v", err)
+	}
+	if !rebuiltView.Device.Registered || rebuiltView.Device.DeviceID != "dev-enrolled" {
+		t.Fatalf("expected GetState to reconstruct device from DB, got %+v", rebuiltView.Device)
+	}
+	info, statErr := os.Stat(cfgPath)
+	if statErr != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected rebuilt config.json with 0600 mode, statErr=%v info=%v", statErr, info)
+	}
+	rebuiltDisk, _ := os.ReadFile(cfgPath)
+	if !strings.Contains(string(rebuiltDisk), `"future_field": "preserve-enroll"`) {
+		t.Fatalf("expected unknown field preserved in rebuilt config.json, got %s", string(rebuiltDisk))
+	}
+
+	// Secrets must never leak in GetState JSON or RedactSecrets with ProcessSpec.Secrets.
+	stateJSON, _ := json.Marshal(rebuiltView)
+	for _, secret := range []string{"ENROLL_PRIVATE_KEY_SECRET", "ENROLL_ACCESS_TOKEN_SECRET"} {
+		if strings.Contains(string(stateJSON), secret) {
+			t.Fatalf("secret %q leaked in GetState JSON: %s", secret, string(stateJSON))
+		}
+	}
+
+	cfg1, err := svc.loadSettings()
+	if err != nil {
+		t.Fatalf("loadSettings: %v", err)
+	}
+	spec1, err := svc.buildSpec(&cfg1)
+	if err != nil {
+		t.Fatalf("buildSpec initial: %v", err)
+	}
+	redacted := sidecar.RedactSecrets("error ENROLL_PRIVATE_KEY_SECRET ENROLL_ACCESS_TOKEN_SECRET", spec1.Secrets)
+	if strings.Contains(redacted, "ENROLL_PRIVATE_KEY_SECRET") || strings.Contains(redacted, "ENROLL_ACCESS_TOKEN_SECRET") {
+		t.Fatalf("expected spec.Secrets to scrub raw device secrets: %s", redacted)
+	}
+
+	// 4. Stale disk file mismatching DB is overwritten from DB and rollback changes Fingerprint.
+	if err := sidecar.WritePrivateFile(cfgPath, []byte(`{"id":"stale-disk","private_key":"STALE"}`)); err != nil {
+		t.Fatalf("write stale disk config: %v", err)
+	}
+	specSynced, err := svc.buildSpec(&cfg1)
+	if err != nil {
+		t.Fatalf("buildSpec sync from DB: %v", err)
+	}
+	if specSynced.Fingerprint != spec1.Fingerprint {
+		t.Fatalf("expected synced fingerprint to match authoritative DB spec")
+	}
+	overwrittenDisk, _ := os.ReadFile(cfgPath)
+	if !strings.Contains(string(overwrittenDisk), "dev-enrolled") || strings.Contains(string(overwrittenDisk), "stale-disk") {
+		t.Fatalf("expected DB to overwrite stale disk config, got %s", string(overwrittenDisk))
+	}
+
+	// Simulate DB rollback to an older device identity and verify Fingerprint changes.
+	cfg1.DeviceConfigRaw = `{"private_key":"ROLLBACK_KEY","endpoint_v4":"162.159.198.9","endpoint_pub_key":"PUB","id":"dev-rollback","access_token":"ROLLBACK_TOK","ipv4":"172.16.0.99","ipv6":"2606::99"}`
+	if err := svc.saveSettingsDB(cfg1); err != nil {
+		t.Fatalf("save rollback DB: %v", err)
+	}
+	cfg2, err := svc.loadSettings()
+	if err != nil {
+		t.Fatalf("load rollback DB: %v", err)
+	}
+	specRollback, err := svc.buildSpec(&cfg2)
+	if err != nil {
+		t.Fatalf("buildSpec rollback: %v", err)
+	}
+	if specRollback.Fingerprint == spec1.Fingerprint {
+		t.Fatal("expected ProcessSpec.Fingerprint to change after DB device credential rollback")
+	}
+	rollbackDisk, _ := os.ReadFile(cfgPath)
+	if !strings.Contains(string(rollbackDisk), "dev-rollback") {
+		t.Fatalf("expected disk overwritten with rolled-back DB config, got %s", string(rollbackDisk))
+	}
+
+	// 5. Legacy lazy backfill: DB without deviceConfigRaw + existing disk config backfills DB once.
+	cfgLegacy := defaultUsqueSettings()
+	legacyRaw := `{"private_key":"LEGACY_KEY","endpoint_v4":"162.159.198.3","endpoint_pub_key":"PUB","id":"dev-legacy","access_token":"LEGACY_TOK","ipv4":"172.16.0.3","ipv6":"2606::3","future_legacy":42}`
+	if err := svc.saveSettingsDB(cfgLegacy); err != nil {
+		t.Fatalf("save legacy settings: %v", err)
+	}
+	if err := sidecar.WritePrivateFile(cfgPath, []byte(legacyRaw)); err != nil {
+		t.Fatalf("write legacy disk config: %v", err)
+	}
+	legacyView, err := svc.GetState()
+	if err != nil {
+		t.Fatalf("GetState legacy backfill: %v", err)
+	}
+	if !legacyView.Device.Registered || legacyView.Device.DeviceID != "dev-legacy" {
+		t.Fatalf("expected legacy device loaded, got %+v", legacyView.Device)
+	}
+	rawDBLegacy, _ := settingSvc.GetUsque()
+	if !strings.Contains(rawDBLegacy, "dev-legacy") || !strings.Contains(rawDBLegacy, "future_legacy") {
+		t.Fatalf("expected legacy disk config lazily backfilled into SQLite, got %s", rawDBLegacy)
+	}
+}
