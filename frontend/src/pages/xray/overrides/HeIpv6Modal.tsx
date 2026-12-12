@@ -26,9 +26,19 @@ import {
   SyncOutlined,
 } from '@ant-design/icons';
 import { FormProvider, useForm } from 'react-hook-form';
+import type { FieldErrors } from 'react-hook-form';
 
 import { HttpUtil } from '@/utils';
 import { FormField } from '@/components/form/rhf';
+import {
+  extractFirstFormError,
+  isValidIPv4,
+  isValidIPv6Prefix,
+  isValidLoopbackHost,
+  reportActionFailure,
+  reportThrownError,
+  splitPrefixesText,
+} from './sidecarFormUtils';
 
 interface HeIpv6ModalProps {
   open: boolean;
@@ -126,12 +136,14 @@ const DEFAULT_VALUES: HeIpv6FormValues = {
 };
 
 const JSON_HEADERS = { headers: { 'Content-Type': 'application/json' } };
+const HE_RESERVED_TOKENS = ['-session-', '-ttl-', '-cidr-', '-ip-'];
 
 export default function HeIpv6Modal({ open, onClose, onSynced }: HeIpv6ModalProps) {
   const { t } = useTranslation();
   const [messageApi, messageContextHolder] = message.useMessage();
   const [loading, setLoading] = useState(false);
   const [busyAction, setBusyAction] = useState('');
+  const [actionError, setActionError] = useState('');
   const [state, setState] = useState<HeIpv6StateView | null>(null);
   const [probe, setProbe] = useState<ProbeResult | null>(null);
   const [logs, setLogs] = useState<string[]>([]);
@@ -168,16 +180,24 @@ export default function HeIpv6Modal({ open, onClose, onSynced }: HeIpv6ModalProp
       const msg = await HttpUtil.post<HeIpv6StateView>('/panel/api/xray/he-ipv6/data');
       if (msg?.success && msg.obj) {
         applyState(msg.obj);
+      } else {
+        reportActionFailure(msg, t('somethingWentWrong'), setActionError, messageApi);
       }
+    } catch (err) {
+      reportThrownError(err, t('somethingWentWrong'), setActionError, messageApi);
     } finally {
       setLoading(false);
     }
-  }, [applyState]);
+  }, [applyState, messageApi, t]);
 
   const fetchLogs = useCallback(async () => {
-    const msg = await HttpUtil.post<string[]>('/panel/api/xray/he-ipv6/logs');
-    if (msg?.success && Array.isArray(msg.obj)) {
-      setLogs(msg.obj);
+    try {
+      const msg = await HttpUtil.post<string[]>('/panel/api/xray/he-ipv6/logs');
+      if (msg?.success && Array.isArray(msg.obj)) {
+        setLogs(msg.obj);
+      }
+    } catch {
+      // Ignore background log refresh errors.
     }
   }, []);
 
@@ -187,55 +207,77 @@ export default function HeIpv6Modal({ open, onClose, onSynced }: HeIpv6ModalProp
     void Promise.all([
       HttpUtil.post<HeIpv6StateView>('/panel/api/xray/he-ipv6/data'),
       HttpUtil.post<string[]>('/panel/api/xray/he-ipv6/logs'),
-    ]).then(([stateMsg, logsMsg]) => {
-      if (!active) return;
-      if (stateMsg?.success && stateMsg.obj) applyState(stateMsg.obj);
-      if (logsMsg?.success && Array.isArray(logsMsg.obj)) setLogs(logsMsg.obj);
-    });
+    ])
+      .then(([stateMsg, logsMsg]) => {
+        if (!active) return;
+        if (stateMsg?.success && stateMsg.obj) {
+          setActionError('');
+          applyState(stateMsg.obj);
+        } else if (stateMsg) {
+          reportActionFailure(stateMsg, t('somethingWentWrong'), setActionError, messageApi);
+        }
+        if (logsMsg?.success && Array.isArray(logsMsg.obj)) setLogs(logsMsg.obj);
+      })
+      .catch((err) => {
+        if (!active) return;
+        reportThrownError(err, t('somethingWentWrong'), setActionError, messageApi);
+      });
     return () => {
       active = false;
     };
-  }, [open, applyState]);
+  }, [open, applyState, messageApi, t]);
 
   function handleClose() {
     setProbe(null);
+    setActionError('');
     onClose();
   }
 
+  function handleInvalidSubmit(errors: FieldErrors<HeIpv6FormValues>) {
+    const errMsg = extractFirstFormError(errors) || t('somethingWentWrong');
+    setActionError(errMsg);
+    messageApi.error(errMsg);
+  }
+
   async function saveSettings(values: HeIpv6FormValues) {
+    setActionError('');
     setBusyAction('save');
     try {
-      const prefixes = values.prefixesText
-        .split(/[\n,]+/)
-        .map((s) => s.trim())
-        .filter(Boolean);
+      const prefixes = splitPrefixesText(values.prefixesText ?? '');
       const msg = await HttpUtil.post<HeIpv6StateView>(
         '/panel/api/xray/he-ipv6/save',
         {
-          enabled: values.enabled,
-          serverIpv4: values.serverIpv4,
-          localIpv4: values.localIpv4,
+          enabled: Boolean(values.enabled),
+          serverIpv4: (values.serverIpv4 ?? '').trim(),
+          localIpv4: (values.localIpv4 ?? '').trim(),
           prefixes,
-          mtu: values.mtu,
-          bindHost: values.bindHost,
-          port: values.port,
-          username: values.username,
-          password: values.password,
-          sessionId: values.sessionId,
-          sessionTtlMins: values.sessionTtlMins,
+          mtu: values.mtu == null ? 0 : Number(values.mtu),
+          bindHost: (values.bindHost ?? '').trim() || '127.0.0.1',
+          port: values.port == null ? 10800 : Number(values.port),
+          username: (values.username ?? '').trim() || 'hepool',
+          password: values.password ?? '',
+          sessionId: (values.sessionId ?? '').trim() || 'main',
+          sessionTtlMins: values.sessionTtlMins == null ? 0 : Number(values.sessionTtlMins),
         },
         JSON_HEADERS,
       );
       if (msg?.success && msg.obj) {
         applyState(msg.obj);
         messageApi.success(t('pages.xray.heIpv6.saved'));
+      } else {
+        reportActionFailure(msg, t('somethingWentWrong'), setActionError, messageApi);
       }
+    } catch (err) {
+      reportThrownError(err, t('somethingWentWrong'), setActionError, messageApi);
     } finally {
       setBusyAction('');
     }
   }
 
+  const handleSaveSubmit = methods.handleSubmit(saveSettings, handleInvalidSubmit);
+
   async function runAction(action: 'start' | 'stop' | 'restart' | 'rotatePassword') {
+    setActionError('');
     setBusyAction(action);
     try {
       const msg = await HttpUtil.post<HeIpv6StateView>(`/panel/api/xray/he-ipv6/${action}`);
@@ -245,25 +287,35 @@ export default function HeIpv6Modal({ open, onClose, onSynced }: HeIpv6ModalProp
         if (action === 'rotatePassword') {
           messageApi.success(t('pages.xray.heIpv6.passwordRotated'));
         }
+      } else {
+        reportActionFailure(msg, t('somethingWentWrong'), setActionError, messageApi);
       }
+    } catch (err) {
+      reportThrownError(err, t('somethingWentWrong'), setActionError, messageApi);
     } finally {
       setBusyAction('');
     }
   }
 
   async function runProbe() {
+    setActionError('');
     setBusyAction('probe');
     try {
       const msg = await HttpUtil.post<ProbeResult>('/panel/api/xray/he-ipv6/probe');
       if (msg?.success && msg.obj) {
         setProbe(msg.obj);
+      } else {
+        reportActionFailure(msg, t('somethingWentWrong'), setActionError, messageApi);
       }
+    } catch (err) {
+      reportThrownError(err, t('somethingWentWrong'), setActionError, messageApi);
     } finally {
       setBusyAction('');
     }
   }
 
   async function syncOutbounds() {
+    setActionError('');
     setBusyAction('sync');
     try {
       const msg = await HttpUtil.post<{ tags: string[] }>(
@@ -275,7 +327,11 @@ export default function HeIpv6Modal({ open, onClose, onSynced }: HeIpv6ModalProp
         await fetchState();
         onSynced?.();
         messageApi.success(t('pages.xray.heIpv6.outboundsSynced'));
+      } else {
+        reportActionFailure(msg, t('somethingWentWrong'), setActionError, messageApi);
       }
+    } catch (err) {
+      reportThrownError(err, t('somethingWentWrong'), setActionError, messageApi);
     } finally {
       setBusyAction('');
     }
@@ -298,7 +354,7 @@ export default function HeIpv6Modal({ open, onClose, onSynced }: HeIpv6ModalProp
           <Alert
             type="warning"
             showIcon
-            message={t('pages.xray.heIpv6.ipv6OnlyWarning')}
+            title={t('pages.xray.heIpv6.ipv6OnlyWarning')}
             description={t('pages.xray.heIpv6.routingGuardNotice')}
           />
 
@@ -325,12 +381,20 @@ export default function HeIpv6Modal({ open, onClose, onSynced }: HeIpv6ModalProp
           </Space>
 
           {pre?.errors?.map((err) => (
-            <Alert key={err} type="error" showIcon message={err} />
+            <Alert key={err} type="error" showIcon title={err} />
           ))}
           {pre?.warnings?.map((warn) => (
-            <Alert key={warn} type="warning" showIcon message={warn} />
+            <Alert key={warn} type="warning" showIcon title={warn} />
           ))}
-          {proc?.lastError && <Alert type="error" showIcon message={proc.lastError} />}
+          {proc?.lastError && <Alert type="error" showIcon title={proc.lastError} />}
+          {actionError && (
+            <Alert
+              type="error"
+              showIcon
+              closable={{ onClose: () => setActionError('') }}
+              title={actionError}
+            />
+          )}
 
           <Space wrap>
             <Button
@@ -379,7 +443,7 @@ export default function HeIpv6Modal({ open, onClose, onSynced }: HeIpv6ModalProp
             <Alert
               type={probe.reachable && probe.authOk ? 'success' : 'error'}
               showIcon
-              message={
+              title={
                 probe.reachable && probe.authOk
                   ? `${probe.address} · SOCKS5 OK (${probe.delayMs} ms)`
                   : `${probe.address} · ${probe.error || 'Probe failed'}`
@@ -466,27 +530,79 @@ export default function HeIpv6Modal({ open, onClose, onSynced }: HeIpv6ModalProp
               colon={false}
               labelCol={{ md: { span: 7 } }}
               wrapperCol={{ md: { span: 17 } }}
-              onFinish={(vals: HeIpv6FormValues) => void saveSettings(vals)}
+              onFinish={() => void handleSaveSubmit()}
             >
               <FormField name="enabled" label={t('enable')} valueProp="checked">
                 <Switch />
               </FormField>
-              <FormField name="serverIpv4" label={t('pages.xray.heIpv6.serverIpv4')}>
+              <FormField
+                name="serverIpv4"
+                label={t('pages.xray.heIpv6.serverIpv4')}
+                rules={{
+                  validate: (val: string) => {
+                    const trimmed = (val ?? '').trim();
+                    if (!trimmed) return 'HE Server IPv4 is required';
+                    return isValidIPv4(trimmed) || 'HE Server IPv4 must be a valid IPv4 address';
+                  },
+                }}
+              >
                 <Input placeholder="216.66.80.30" />
               </FormField>
-              <FormField name="localIpv4" label={t('pages.xray.heIpv6.localIpv4')}>
+              <FormField
+                name="localIpv4"
+                label={t('pages.xray.heIpv6.localIpv4')}
+                rules={{
+                  validate: (val: string) => {
+                    const trimmed = (val ?? '').trim();
+                    if (!trimmed) return true;
+                    return isValidIPv4(trimmed) || 'Local IPv4 (NAT) must be a valid IPv4 address';
+                  },
+                }}
+              >
                 <Input placeholder="Optional NAT local IPv4" />
               </FormField>
-              <FormField name="prefixesText" label={t('pages.xray.heIpv6.prefixes')}>
+              <FormField
+                name="prefixesText"
+                label={t('pages.xray.heIpv6.prefixes')}
+                rules={{
+                  validate: (val: string) => {
+                    const list = splitPrefixesText(val ?? '');
+                    if (list.length === 0) {
+                      return 'At least one routed IPv6 prefix (/64 or /48) is required';
+                    }
+                    const invalid = list.find((item) => !isValidIPv6Prefix(item));
+                    return invalid ? `Invalid IPv6 prefix: ${invalid}` : true;
+                  },
+                }}
+              >
                 <Input.TextArea
                   rows={3}
                   placeholder={'2001:470:1f00:abcd::/64\n2001:470:abcd::/48'}
                 />
               </FormField>
-              <FormField name="mtu" label="MTU">
-                <InputNumber min={1280} max={65535} style={{ width: 140 }} />
+              <FormField
+                name="mtu"
+                label="MTU"
+                rules={{
+                  validate: (val: number | null | undefined) => {
+                    if (val == null || val === 0) return true;
+                    return (
+                      (Number.isInteger(val) && val >= 1280 && val <= 65535) ||
+                      'MTU must be 0 (default 1480) or between 1280 and 65535'
+                    );
+                  },
+                }}
+              >
+                <InputNumber min={0} max={65535} style={{ width: 140 }} />
               </FormField>
-              <FormField name="bindHost" label={t('pages.xray.sidecar.bindHost')}>
+              <FormField
+                name="bindHost"
+                label={t('pages.xray.sidecar.bindHost')}
+                rules={{
+                  validate: (val: string) =>
+                    isValidLoopbackHost(val ?? '') || 'Bind address must be 127.0.0.1 or ::1',
+                }}
+              >
                 <Select
                   options={[
                     { value: '127.0.0.1', label: '127.0.0.1 (Loopback IPv4)' },
@@ -494,13 +610,33 @@ export default function HeIpv6Modal({ open, onClose, onSynced }: HeIpv6ModalProp
                   ]}
                 />
               </FormField>
-              <FormField name="port" label={t('pages.xray.sidecar.port')}>
+              <FormField
+                name="port"
+                label={t('pages.xray.sidecar.port')}
+                rules={{
+                  validate: (val: number | null | undefined) => {
+                    if (val == null) return 'Port is required';
+                    return (
+                      (Number.isInteger(val) && val >= 1 && val <= 65535) || 'Port must be 1-65535'
+                    );
+                  },
+                }}
+              >
                 <InputNumber min={1} max={65535} style={{ width: 140 }} />
               </FormField>
               <FormField
                 name="username"
                 label={t('username')}
                 extra={t('pages.xray.heIpv6.usernameRule')}
+                rules={{
+                  validate: (val: string) => {
+                    const trimmed = (val ?? '').trim();
+                    const reserved = HE_RESERVED_TOKENS.find((tok) => trimmed.includes(tok));
+                    return reserved
+                      ? `Base username must not contain reserved selector "${reserved}"`
+                      : true;
+                  },
+                }}
               >
                 <Input placeholder="hepool" autoComplete="off" />
               </FormField>
@@ -514,10 +650,32 @@ export default function HeIpv6Modal({ open, onClose, onSynced }: HeIpv6ModalProp
                   }
                 />
               </FormField>
-              <FormField name="sessionId" label={t('pages.xray.heIpv6.sessionId')}>
+              <FormField
+                name="sessionId"
+                label={t('pages.xray.heIpv6.sessionId')}
+                rules={{
+                  validate: (val: string) => {
+                    const trimmed = (val ?? '').trim();
+                    const reserved = HE_RESERVED_TOKENS.find((tok) => trimmed.includes(tok));
+                    return reserved ? `Session ID must not contain "${reserved}"` : true;
+                  },
+                }}
+              >
                 <Input placeholder="main" />
               </FormField>
-              <FormField name="sessionTtlMins" label={t('pages.xray.heIpv6.sessionTtlMins')}>
+              <FormField
+                name="sessionTtlMins"
+                label={t('pages.xray.heIpv6.sessionTtlMins')}
+                rules={{
+                  validate: (val: number | null | undefined) => {
+                    if (val == null) return true;
+                    return (
+                      (Number.isInteger(val) && val >= 0 && val <= 10080) ||
+                      'Session TTL must be between 0 and 10080 minutes'
+                    );
+                  },
+                }}
+              >
                 <InputNumber min={0} max={10080} style={{ width: 140 }} />
               </FormField>
               <Form.Item wrapperCol={{ md: { offset: 7, span: 17 } }}>
