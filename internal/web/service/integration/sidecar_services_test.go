@@ -112,6 +112,11 @@ func TestUsqueSaveRegisterRedactsSecretsAndSyncsOutbound(t *testing.T) {
 		t.Fatalf("scout endpoint override not persisted: %+v", st2.Settings)
 	}
 
+	xraySvc := &service.XraySettingService{}
+	if err := xraySvc.SaveXraySetting(`{"inbounds":[],"outbounds":[{"tag":"direct","protocol":"freedom"}],"routing":{"domainStrategy":"IPIfNonMatch","rules":[]}}`); err != nil {
+		t.Fatalf("SaveXraySetting: %v", err)
+	}
+
 	addr, err := svc.SyncOutbound()
 	if err != nil {
 		t.Fatalf("SyncOutbound: %v", err)

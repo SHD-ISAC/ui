@@ -197,6 +197,9 @@ func getDevUpdateInfo() (*PanelUpdateInfo, error) {
 // setting. Returns the run ID to pass to GetUpdateStatus so the caller can
 // tell this run's result apart from a stale one.
 func (s *PanelService) StartUpdate() (int64, error) {
+	if config.IsSponsorDisabled() {
+		return 0, errWebSelfUpdateDisabled
+	}
 	return s.startUpdate(devChannelActive())
 }
 

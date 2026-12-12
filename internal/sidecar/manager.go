@@ -2,7 +2,6 @@ package sidecar
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -194,30 +193,6 @@ func probeSOCKS5Stream(conn net.Conn, addrStr, username, password string, timeou
 		AuthOK:    true,
 		DelayMs:   delayMs,
 	}
-}
-
-// parseVfsCapNetRaw decodes Linux security.capability xattr bytes for CAP_NET_RAW (bit 13).
-func parseVfsCapNetRaw(raw []byte) bool {
-	const (
-		vfsCapRevisionMask   uint32 = 0xFF000000
-		vfsCapRevision2      uint32 = 0x02000000
-		vfsCapRevision3      uint32 = 0x03000000
-		vfsCapFlagsEffective uint32 = 0x000001
-		capNetRawMask        uint32 = 1 << 13
-	)
-	if len(raw) < 20 {
-		return false
-	}
-	magicEtc := binary.LittleEndian.Uint32(raw[0:4])
-	rev := magicEtc & vfsCapRevisionMask
-	if rev != vfsCapRevision2 && rev != vfsCapRevision3 {
-		return false
-	}
-	if magicEtc&vfsCapFlagsEffective == 0 {
-		return false
-	}
-	permittedLow := binary.LittleEndian.Uint32(raw[4:8])
-	return permittedLow&capNetRawMask != 0
 }
 
 // BuildLoopbackSOCKSOutbound constructs an Xray SOCKS outbound pinned strictly to a loopback host.

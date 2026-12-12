@@ -256,7 +256,12 @@ func (p *Process) supervise(ctx context.Context, spec ProcessSpec, loopDone chan
 
 func (p *Process) runOnce(ctx context.Context, spec ProcessSpec) error {
 	args := slices.Clone(spec.Args)
-	cmd := exec.Command(spec.BinaryPath, args...)
+	cmd := exec.CommandContext(ctx, spec.BinaryPath, args...)
+	cmd.Cancel = func() error {
+		signalTerminate(cmd)
+		return nil
+	}
+	cmd.WaitDelay = spec.StopGrace
 	if spec.WorkDir != "" {
 		cmd.Dir = spec.WorkDir
 	}

@@ -11,6 +11,7 @@ import (
 
 	"github.com/mhsanaei/3x-ui/v3/internal/database/dbtest"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/locale"
+	"github.com/mhsanaei/3x-ui/v3/internal/web/service"
 )
 
 func setupSidecarControllerTest(t *testing.T) *gin.Engine {
@@ -20,6 +21,10 @@ func setupSidecarControllerTest(t *testing.T) *gin.Engine {
 	t.Setenv("XUI_DB_FOLDER", dbDir)
 	t.Setenv("XUI_BIN_FOLDER", t.TempDir())
 	dbtest.InitDB(t, filepath.Join(dbDir, "x-ui.db"))
+	xraySvc := &service.XraySettingService{}
+	if err := xraySvc.SaveXraySetting(`{"inbounds":[],"outbounds":[{"tag":"direct","protocol":"freedom"}],"routing":{"domainStrategy":"IPIfNonMatch","rules":[]}}`); err != nil {
+		t.Fatalf("seed xrayTemplateConfig: %v", err)
+	}
 
 	engine := gin.New()
 	engine.Use(func(c *gin.Context) {
