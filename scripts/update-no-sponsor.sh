@@ -106,6 +106,7 @@ verify_and_extract_single() {
   local asset="$2"
   local expected_entry="$3"
   local out_file="$4"
+  local pinned_sha="${5:-}"
 
   curl -fL --retry 4 --connect-timeout 20 --max-time 300 -o "$temp/$asset" "$base_url/$asset"
   curl -fL --retry 4 --connect-timeout 20 --max-time 60 -o "$temp/$asset.sha256" "$base_url/$asset.sha256"
@@ -113,8 +114,17 @@ verify_and_extract_single() {
   local expected
   expected="$(awk -v f="$asset" '($2==f || $2=="./"f || NF==1){print $1; exit}' "$temp/$asset.sha256")"
   [[ "$expected" =~ ^[a-fA-F0-9]{64}$ ]] || die "Invalid SHA256 file for $asset"
-  (cd "$temp" && printf '%s  %s\n' "$expected" "$asset" | sha256sum --check --status -) ||
-    die "SHA256 mismatch for $asset; aborting cleanly"
+  if [[ -n "$pinned_sha" ]]; then
+    local expected_lower
+    expected_lower="$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]')"
+    [[ "$expected_lower" == "$pinned_sha" ]] ||
+      die "Pinned SHA256 mismatch for $asset.sha256 (got $expected_lower, want $pinned_sha); aborting cleanly"
+    (cd "$temp" && printf '%s  %s\n' "$pinned_sha" "$asset" | sha256sum --check --status -) ||
+      die "Pinned SHA256 mismatch for $asset; aborting cleanly"
+  else
+    (cd "$temp" && printf '%s  %s\n' "$expected" "$asset" | sha256sum --check --status -) ||
+      die "SHA256 mismatch for $asset; aborting cleanly"
+  fi
 
   local entries
   entries="$(tar -tzf "$temp/$asset")"
@@ -165,35 +175,25 @@ if [[ "$want_he" -eq 1 ]]; then
   verify_and_extract_single "$base_url" "$he_asset" "$he_bin_name" "$temp/$he_bin_name.new"
 fi
 
+default_usque_tag="sidecar-v4.2.1-1"
+default_usque_sha256_amd64="0f3c9849d1cbef35a62fffb983951b132520bbb6d76664f62570f7634c015532"
+default_usque_sha256_arm64="1c5bb1c350275e2deaa52bc33274bc0f83f9700d94984b5621de981a4aa4e20b"
 usque_asset="usque-linux-${arch}.tar.gz"
 usque_bin_name="usque-linux-${arch}"
 if [[ "$want_usque" -eq 1 ]]; then
+  pinned_usque_sha=""
   if [[ -z "$usque_tag" ]]; then
-    curl -fsSL --retry 4 --connect-timeout 20 --max-time 60 \
-      -o "$temp/usque-releases.json" "https://api.github.com/repos/SHD-ISAC/usque/releases?per_page=50"
-    usque_tag="$(python3 - "$temp/usque-releases.json" "$usque_asset" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-releases = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-asset = sys.argv[2]
-required = {asset, f"{asset}.sha256"}
-eligible = [
-    r for r in releases
-    if not r.get("draft")
-    and r.get("published_at")
-    and required.issubset({a.get("name") for a in r.get("assets", [])})
-]
-eligible.sort(key=lambda r: r["published_at"], reverse=True)
-if eligible:
-    print(eligible[0]["tag_name"])
-PY
-)"
-    [[ -n "$usque_tag" ]] || die "No published SHD-ISAC/usque release found containing ${usque_asset}; publish or pass --usque-tag <tag>"
+    usque_tag="$default_usque_tag"
+  fi
+  [[ "$usque_tag" =~ ^[A-Za-z0-9._+-]+$ ]] || die "Invalid usque release tag: $usque_tag"
+  if [[ "$usque_tag" == "$default_usque_tag" ]]; then
+    case "$arch" in
+      amd64) pinned_usque_sha="$default_usque_sha256_amd64" ;;
+      arm64) pinned_usque_sha="$default_usque_sha256_arm64" ;;
+    esac
   fi
   log "Downloading verified sidecar $usque_bin_name from SHD-ISAC/usque@$usque_tag"
-  verify_and_extract_single "https://github.com/SHD-ISAC/usque/releases/download/${usque_tag}" "$usque_asset" "usque" "$temp/$usque_bin_name.new"
+  verify_and_extract_single "https://github.com/SHD-ISAC/usque/releases/download/${usque_tag}" "$usque_asset" "usque" "$temp/$usque_bin_name.new" "$pinned_usque_sha"
 fi
 
 scripts_asset="no-sponsor-scripts.tar.gz"
