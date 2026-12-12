@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -366,7 +367,7 @@ func TestNoSponsorDisablesWebSelfUpdate(t *testing.T) {
 		t.Fatalf("unexpected GetUpdateInfo under XUI_DISABLE_SPONSOR=true: %+v", info)
 	}
 
-	if _, err := svc.StartUpdate(); err == nil || !os.IsNotExist(err) && !strings.Contains(err.Error(), "sudo x-ui update") {
+	if _, err := svc.StartUpdate(); err == nil || !strings.Contains(err.Error(), "sudo x-ui update") {
 		t.Fatalf("expected StartUpdate refusal mentioning sudo x-ui update, got %v", err)
 	}
 	if _, err := svc.StartUpdateChannel(true); err == nil || !strings.Contains(err.Error(), "sudo x-ui update") {

@@ -11,6 +11,8 @@ on:
       - "go.sum"
       - ".nvmrc"
       - "frontend/**"
+      - "docs/public/openapi.json"
+      - "internal/web/translation/**"
       - "scripts/update-no-sponsor.sh"
       - "x-ui.sh"
       - ".github/workflows/no-sponsor.yml"
@@ -42,20 +44,48 @@ jobs:
           node-version-file: .nvmrc
           cache: npm
           cache-dependency-path: frontend/package-lock.json
-      - name: Build frontend
+      - name: Frontend checks and build
         working-directory: frontend
         run: |
           npm ci
+          npm run format:check
+          npm run lint
+          npm run typecheck
+          npx vitest run --project unit --project components
           npm run build
-      - name: Vet and test sidecar and no-sponsor packages
+          npm run gen
+      - name: Check OpenAPI generated sync
+        run: |
+          git diff --exit-code -- frontend/src/generated frontend/public/openapi.json
+          cmp frontend/public/openapi.json docs/public/openapi.json
+      - name: Vet and test Go packages with race detector
         env:
           CGO_ENABLED: "1"
         run: |
           go vet ./...
-          go test -race -shuffle=on -count=1 ./internal/sidecar ./internal/config ./internal/web/service/panel ./internal/web/service/integration ./internal/web/controller
+          go test -race -shuffle=on -count=1 ./internal/sidecar ./internal/config ./internal/web ./internal/web/service/panel ./internal/web/service/integration ./internal/web/controller
+
+  golangci:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Stub internal/web/dist for go:embed
+        run: mkdir -p internal/web/dist && touch internal/web/dist/.gitkeep
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.15.0
 
   build-xui:
-    needs: verify
+    needs: [verify, golangci]
     strategy:
       fail-fast: false
       matrix:
@@ -168,9 +198,15 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Lint and package updater scripts
+      - name: Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Lint workflows and shell scripts and package updater
         run: |
           set -euo pipefail
+          go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -color -shellcheck=
           sudo apt-get update
           sudo apt-get install -y shellcheck
           shellcheck --severity=error x-ui.sh scripts/update-no-sponsor.sh

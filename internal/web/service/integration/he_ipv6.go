@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -271,7 +272,7 @@ func writeHEDiskConfig(cfg HeIpv6Settings) (string, []byte, error) {
 		LocalIPv4:  cfg.LocalIPv4,
 		Prefixes:   cfg.Prefixes,
 		MTU:        cfg.MTU,
-		Listen:     net.JoinHostPort(cfg.BindHost, common.IntToString(cfg.Port)),
+		Listen:     net.JoinHostPort(cfg.BindHost, strconv.Itoa(cfg.Port)),
 		Users: map[string]string{
 			cfg.Username: cfg.Password,
 		},
@@ -290,7 +291,7 @@ func writeHEDiskConfig(cfg HeIpv6Settings) (string, []byte, error) {
 func (s *HeIpv6Service) stickyUser(cfg HeIpv6Settings) string {
 	u := cfg.Username + "-session-" + cfg.SessionID
 	if cfg.SessionTTLMins > 0 {
-		u += "-ttl-" + common.IntToString(cfg.SessionTTLMins)
+		u += "-ttl-" + strconv.Itoa(cfg.SessionTTLMins)
 	}
 	return u
 }
