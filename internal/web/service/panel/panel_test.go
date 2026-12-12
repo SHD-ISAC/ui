@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -351,5 +352,25 @@ func TestGetUpdateStatus(t *testing.T) {
 	writeStatusFile(t, path, 1, "some-unrecognized-state")
 	if got := svc.GetUpdateStatus(); got.State != updateStatePending {
 		t.Fatalf("unrecognized state normalizes to pending: State = %q, want %q", got.State, updateStatePending)
+	}
+}
+
+func TestNoSponsorDisablesWebSelfUpdate(t *testing.T) {
+	t.Setenv("XUI_DISABLE_SPONSOR", "true")
+	svc := &PanelService{}
+
+	info, err := svc.GetUpdateInfo()
+	if err != nil {
+		t.Fatalf("GetUpdateInfo: %v", err)
+	}
+	if !info.SelfUpdateDisabled || info.UpdateAvailable || info.Channel != "no-sponsor" {
+		t.Fatalf("unexpected GetUpdateInfo under XUI_DISABLE_SPONSOR=true: %+v", info)
+	}
+
+	if _, err := svc.StartUpdate(); err == nil || !strings.Contains(err.Error(), "sudo x-ui update") {
+		t.Fatalf("expected StartUpdate refusal mentioning sudo x-ui update, got %v", err)
+	}
+	if _, err := svc.StartUpdateChannel(true); err == nil || !strings.Contains(err.Error(), "sudo x-ui update") {
+		t.Fatalf("expected StartUpdateChannel refusal mentioning sudo x-ui update, got %v", err)
 	}
 }

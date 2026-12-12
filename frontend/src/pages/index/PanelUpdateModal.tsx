@@ -17,6 +17,7 @@ export interface PanelUpdateInfo {
   currentCommit?: string;
   latestCommit?: string;
   updateAvailable: boolean;
+  selfUpdateDisabled?: boolean;
 }
 
 interface BusyEvent {
@@ -132,7 +133,15 @@ export default function PanelUpdateModal({
     <>
       {contextHolder}
       <Modal open={open} title={t('pages.index.updatePanel')} footer={null} onCancel={onClose}>
-        {info.updateAvailable && (
+        {info.selfUpdateDisabled && (
+          <Alert
+            type="info"
+            className="mb-12"
+            title={t('pages.index.panelUpdateNoSponsorHint')}
+            showIcon
+          />
+        )}
+        {info.updateAvailable && !info.selfUpdateDisabled && (
           <Alert
             type="warning"
             className="mb-12"
@@ -147,6 +156,7 @@ export default function PanelUpdateModal({
             <Switch
               aria-label={t('pages.index.devChannel')}
               checked={!!devChannelEnable}
+              disabled={Boolean(info.selfUpdateDisabled)}
               loading={channelBusy}
               onChange={handleChannel}
             />
@@ -193,7 +203,7 @@ export default function PanelUpdateModal({
         <div className="actions-row">
           <Button
             type="primary"
-            disabled={!info.updateAvailable}
+            disabled={!info.updateAvailable || Boolean(info.selfUpdateDisabled)}
             onClick={updatePanel}
             icon={<CloudDownloadOutlined aria-hidden />}
           >

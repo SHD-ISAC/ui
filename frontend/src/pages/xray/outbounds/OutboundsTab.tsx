@@ -100,6 +100,8 @@ interface OutboundsTabProps {
   onShowWarp: () => void;
   onShowNord: () => void;
   onShowPia: () => void;
+  onShowUsque?: () => void;
+  onShowHeIpv6?: () => void;
   onRefreshXrayData?: () => void;
 }
 
@@ -121,6 +123,8 @@ export default function OutboundsTab({
   onShowWarp,
   onShowNord,
   onShowPia,
+  onShowUsque,
+  onShowHeIpv6,
   onRefreshXrayData,
 }: OutboundsTabProps) {
   const { t } = useTranslation();
@@ -582,6 +586,18 @@ export default function OutboundsTab({
                       icon: <ApiOutlined aria-hidden />,
                       label: t('pages.xray.pia.menu'),
                       onClick: onShowPia,
+                    },
+                    {
+                      key: 'usque',
+                      icon: <CloudOutlined aria-hidden />,
+                      label: t('pages.xray.usque.menu'),
+                      onClick: onShowUsque,
+                    },
+                    {
+                      key: 'he-ipv6',
+                      icon: <ApiOutlined aria-hidden />,
+                      label: t('pages.xray.heIpv6.menu'),
+                      onClick: onShowHeIpv6,
                     },
                     { type: 'divider' },
                     {

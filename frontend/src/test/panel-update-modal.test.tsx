@@ -59,4 +59,25 @@ describe('panel update modal', () => {
       tip: 'Installation is in progress, please do not refresh this page (dev+new)',
     });
   });
+
+  it('disables web self-update and shows CLI instruction when selfUpdateDisabled is true', () => {
+    renderWithProviders(
+      <PanelUpdateModal
+        open
+        info={{
+          channel: 'no-sponsor',
+          currentVersion: '3.12.0',
+          latestVersion: '3.12.0',
+          updateAvailable: false,
+          selfUpdateDisabled: true,
+        }}
+        onClose={vi.fn()}
+        onBusy={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText(/sudo x-ui update/)).toBeTruthy();
+    const btn = screen.getByRole('button', { name: /Update Panel/ }) as HTMLButtonElement;
+    expect(btn.disabled).toBe(true);
+  });
 });
