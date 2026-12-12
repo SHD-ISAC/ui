@@ -26,9 +26,18 @@ import {
   SyncOutlined,
 } from '@ant-design/icons';
 import { FormProvider, useForm } from 'react-hook-form';
+import type { FieldErrors } from 'react-hook-form';
 
 import { HttpUtil } from '@/utils';
 import { FormField } from '@/components/form/rhf';
+import {
+  extractFirstFormError,
+  isValidIPv4,
+  isValidIPv6,
+  isValidLoopbackHost,
+  reportActionFailure,
+  reportThrownError,
+} from './sidecarFormUtils';
 
 interface UsqueModalProps {
   open: boolean;
@@ -150,6 +159,7 @@ export default function UsqueModal({ open, onClose, onSynced }: UsqueModalProps)
   const [messageApi, messageContextHolder] = message.useMessage();
   const [loading, setLoading] = useState(false);
   const [busyAction, setBusyAction] = useState('');
+  const [actionError, setActionError] = useState('');
   const [state, setState] = useState<UsqueStateView | null>(null);
   const [probe, setProbe] = useState<ProbeResult | null>(null);
   const [logs, setLogs] = useState<string[]>([]);
@@ -197,16 +207,24 @@ export default function UsqueModal({ open, onClose, onSynced }: UsqueModalProps)
       const msg = await HttpUtil.post<UsqueStateView>('/panel/api/xray/usque/data');
       if (msg?.success && msg.obj) {
         applyState(msg.obj);
+      } else {
+        reportActionFailure(msg, t('somethingWentWrong'), setActionError, messageApi);
       }
+    } catch (err) {
+      reportThrownError(err, t('somethingWentWrong'), setActionError, messageApi);
     } finally {
       setLoading(false);
     }
-  }, [applyState]);
+  }, [applyState, messageApi, t]);
 
   const fetchLogs = useCallback(async () => {
-    const msg = await HttpUtil.post<string[]>('/panel/api/xray/usque/logs');
-    if (msg?.success && Array.isArray(msg.obj)) {
-      setLogs(msg.obj);
+    try {
+      const msg = await HttpUtil.post<string[]>('/panel/api/xray/usque/logs');
+      if (msg?.success && Array.isArray(msg.obj)) {
+        setLogs(msg.obj);
+      }
+    } catch {
+      // Ignore background log refresh errors.
     }
   }, []);
 
@@ -216,64 +234,117 @@ export default function UsqueModal({ open, onClose, onSynced }: UsqueModalProps)
     void Promise.all([
       HttpUtil.post<UsqueStateView>('/panel/api/xray/usque/data'),
       HttpUtil.post<string[]>('/panel/api/xray/usque/logs'),
-    ]).then(([stateMsg, logsMsg]) => {
-      if (!active) return;
-      if (stateMsg?.success && stateMsg.obj) applyState(stateMsg.obj);
-      if (logsMsg?.success && Array.isArray(logsMsg.obj)) setLogs(logsMsg.obj);
-    });
+    ])
+      .then(([stateMsg, logsMsg]) => {
+        if (!active) return;
+        if (stateMsg?.success && stateMsg.obj) {
+          setActionError('');
+          applyState(stateMsg.obj);
+        } else if (stateMsg) {
+          reportActionFailure(stateMsg, t('somethingWentWrong'), setActionError, messageApi);
+        }
+        if (logsMsg?.success && Array.isArray(logsMsg.obj)) setLogs(logsMsg.obj);
+      })
+      .catch((err) => {
+        if (!active) return;
+        reportThrownError(err, t('somethingWentWrong'), setActionError, messageApi);
+      });
     return () => {
       active = false;
     };
-  }, [open, applyState]);
+  }, [open, applyState, messageApi, t]);
 
   function handleClose() {
     setProbe(null);
+    setActionError('');
     onClose();
   }
 
+  function handleInvalidSubmit(errors: FieldErrors<UsqueFormValues>) {
+    const errMsg = extractFirstFormError(errors) || t('somethingWentWrong');
+    setActionError(errMsg);
+    messageApi.error(errMsg);
+  }
+
   async function saveSettings(values: UsqueFormValues) {
+    setActionError('');
     setBusyAction('save');
     try {
       const msg = await HttpUtil.post<UsqueStateView>(
         '/panel/api/xray/usque/save',
-        values,
+        {
+          enabled: Boolean(values.enabled),
+          mode: values.mode || 'socks',
+          bindHost: (values.bindHost ?? '').trim() || '127.0.0.1',
+          port: values.port == null ? 10810 : Number(values.port),
+          username: (values.username ?? '').trim(),
+          password: values.password ?? '',
+          clearPassword: Boolean(values.clearPassword),
+          sni: (values.sni ?? '').trim() || 'zt-masque.cloudflareclient.com',
+          connectPort: values.connectPort == null ? 443 : Number(values.connectPort),
+          endpointV4: (values.endpointV4 ?? '').trim(),
+          endpointV6: (values.endpointV6 ?? '').trim(),
+          useIPv6: Boolean(values.useIPv6),
+          useHTTP2: Boolean(values.useHTTP2),
+          alwaysReconnect: Boolean(values.alwaysReconnect),
+          noTunnelIPv4: Boolean(values.noTunnelIPv4),
+          noTunnelIPv6: Boolean(values.noTunnelIPv6),
+          outboundTag: (values.outboundTag ?? '').trim() || 'usque-zt',
+        },
         JSON_HEADERS,
       );
       if (msg?.success && msg.obj) {
         applyState(msg.obj);
         messageApi.success(t('pages.xray.usque.saved'));
+      } else {
+        reportActionFailure(msg, t('somethingWentWrong'), setActionError, messageApi);
       }
+    } catch (err) {
+      reportThrownError(err, t('somethingWentWrong'), setActionError, messageApi);
     } finally {
       setBusyAction('');
     }
   }
 
+  const handleSaveSubmit = methods.handleSubmit(saveSettings, handleInvalidSubmit);
+
   async function runAction(action: 'start' | 'stop' | 'restart') {
+    setActionError('');
     setBusyAction(action);
     try {
       const msg = await HttpUtil.post<UsqueStateView>(`/panel/api/xray/usque/${action}`);
       if (msg?.success && msg.obj) {
         applyState(msg.obj);
         await fetchLogs();
+      } else {
+        reportActionFailure(msg, t('somethingWentWrong'), setActionError, messageApi);
       }
+    } catch (err) {
+      reportThrownError(err, t('somethingWentWrong'), setActionError, messageApi);
     } finally {
       setBusyAction('');
     }
   }
 
   async function runProbe() {
+    setActionError('');
     setBusyAction('probe');
     try {
       const msg = await HttpUtil.post<ProbeResult>('/panel/api/xray/usque/probe');
       if (msg?.success && msg.obj) {
         setProbe(msg.obj);
+      } else {
+        reportActionFailure(msg, t('somethingWentWrong'), setActionError, messageApi);
       }
+    } catch (err) {
+      reportThrownError(err, t('somethingWentWrong'), setActionError, messageApi);
     } finally {
       setBusyAction('');
     }
   }
 
   async function runRegister() {
+    setActionError('');
     setBusyAction('register');
     try {
       const msg = await HttpUtil.post<UsqueStateView>(
@@ -285,13 +356,18 @@ export default function UsqueModal({ open, onClose, onSynced }: UsqueModalProps)
         setJwtInput('');
         applyState(msg.obj);
         messageApi.success(t('pages.xray.usque.registered'));
+      } else {
+        reportActionFailure(msg, t('somethingWentWrong'), setActionError, messageApi);
       }
+    } catch (err) {
+      reportThrownError(err, t('somethingWentWrong'), setActionError, messageApi);
     } finally {
       setBusyAction('');
     }
   }
 
   async function runEnroll() {
+    setActionError('');
     setBusyAction('enroll');
     try {
       const msg = await HttpUtil.post<UsqueStateView>(
@@ -302,13 +378,18 @@ export default function UsqueModal({ open, onClose, onSynced }: UsqueModalProps)
       if (msg?.success && msg.obj) {
         applyState(msg.obj);
         messageApi.success(t('pages.xray.usque.enrolled'));
+      } else {
+        reportActionFailure(msg, t('somethingWentWrong'), setActionError, messageApi);
       }
+    } catch (err) {
+      reportThrownError(err, t('somethingWentWrong'), setActionError, messageApi);
     } finally {
       setBusyAction('');
     }
   }
 
   async function runScout() {
+    setActionError('');
     setBusyAction('scout');
     try {
       const msg = await HttpUtil.post<ScoutCandidate[]>(
@@ -324,13 +405,18 @@ export default function UsqueModal({ open, onClose, onSynced }: UsqueModalProps)
       );
       if (msg?.success && Array.isArray(msg.obj)) {
         setScoutResults(msg.obj);
+      } else {
+        reportActionFailure(msg, t('somethingWentWrong'), setActionError, messageApi);
       }
+    } catch (err) {
+      reportThrownError(err, t('somethingWentWrong'), setActionError, messageApi);
     } finally {
       setBusyAction('');
     }
   }
 
   async function applyScout(item: ScoutCandidate) {
+    setActionError('');
     setBusyAction('applyEndpoint');
     try {
       const msg = await HttpUtil.post<UsqueStateView>(
@@ -341,13 +427,18 @@ export default function UsqueModal({ open, onClose, onSynced }: UsqueModalProps)
       if (msg?.success && msg.obj) {
         applyState(msg.obj);
         messageApi.success(t('pages.xray.usque.endpointApplied'));
+      } else {
+        reportActionFailure(msg, t('somethingWentWrong'), setActionError, messageApi);
       }
+    } catch (err) {
+      reportThrownError(err, t('somethingWentWrong'), setActionError, messageApi);
     } finally {
       setBusyAction('');
     }
   }
 
   async function syncOutbound() {
+    setActionError('');
     setBusyAction('sync');
     try {
       const msg = await HttpUtil.post<{ address: string }>('/panel/api/xray/usque/syncOutbound');
@@ -355,7 +446,11 @@ export default function UsqueModal({ open, onClose, onSynced }: UsqueModalProps)
         await fetchState();
         onSynced?.();
         messageApi.success(t('pages.xray.usque.outboundSynced'));
+      } else {
+        reportActionFailure(msg, t('somethingWentWrong'), setActionError, messageApi);
       }
+    } catch (err) {
+      reportThrownError(err, t('somethingWentWrong'), setActionError, messageApi);
     } finally {
       setBusyAction('');
     }
@@ -404,10 +499,18 @@ export default function UsqueModal({ open, onClose, onSynced }: UsqueModalProps)
             <Alert
               type="warning"
               showIcon
-              message={t('pages.xray.sidecar.binaryMissingDetail', { path: proc.binaryPath })}
+              title={t('pages.xray.sidecar.binaryMissingDetail', { path: proc.binaryPath })}
             />
           )}
-          {proc?.lastError && <Alert type="error" showIcon message={proc.lastError} />}
+          {proc?.lastError && <Alert type="error" showIcon title={proc.lastError} />}
+          {actionError && (
+            <Alert
+              type="error"
+              showIcon
+              closable={{ onClose: () => setActionError('') }}
+              title={actionError}
+            />
+          )}
           {dev?.registered && (
             <Typography.Text type="secondary">
               {t('pages.xray.usque.tunnelSummary', {
@@ -465,7 +568,7 @@ export default function UsqueModal({ open, onClose, onSynced }: UsqueModalProps)
             <Alert
               type={probe.reachable && probe.authOk ? 'success' : 'error'}
               showIcon
-              message={
+              title={
                 probe.reachable && probe.authOk
                   ? `${probe.address} · SOCKS5 OK (${probe.delayMs} ms)`
                   : `${probe.address} · ${probe.error || 'Probe failed'}`
@@ -481,7 +584,7 @@ export default function UsqueModal({ open, onClose, onSynced }: UsqueModalProps)
                 label: t('pages.xray.usque.registrationSection'),
                 children: (
                   <Space orientation="vertical" size="small" style={{ width: '100%' }}>
-                    <Alert type="info" showIcon message={t('pages.xray.usque.jwtHint')} />
+                    <Alert type="info" showIcon title={t('pages.xray.usque.jwtHint')} />
                     <Input.Password
                       aria-label={t('pages.xray.usque.jwtPlaceholder')}
                       value={jwtInput}
@@ -652,7 +755,7 @@ export default function UsqueModal({ open, onClose, onSynced }: UsqueModalProps)
               colon={false}
               labelCol={{ md: { span: 7 } }}
               wrapperCol={{ md: { span: 17 } }}
-              onFinish={(vals: UsqueFormValues) => void saveSettings(vals)}
+              onFinish={() => void handleSaveSubmit()}
             >
               <FormField name="enabled" label={t('enable')} valueProp="checked">
                 <Switch />
@@ -665,7 +768,14 @@ export default function UsqueModal({ open, onClose, onSynced }: UsqueModalProps)
                   ]}
                 />
               </FormField>
-              <FormField name="bindHost" label={t('pages.xray.sidecar.bindHost')}>
+              <FormField
+                name="bindHost"
+                label={t('pages.xray.sidecar.bindHost')}
+                rules={{
+                  validate: (val: string) =>
+                    isValidLoopbackHost(val ?? '') || 'Bind address must be 127.0.0.1 or ::1',
+                }}
+              >
                 <Select
                   options={[
                     { value: '127.0.0.1', label: '127.0.0.1 (Loopback IPv4)' },
@@ -673,16 +783,56 @@ export default function UsqueModal({ open, onClose, onSynced }: UsqueModalProps)
                   ]}
                 />
               </FormField>
-              <FormField name="port" label={t('pages.xray.sidecar.port')}>
+              <FormField
+                name="port"
+                label={t('pages.xray.sidecar.port')}
+                rules={{
+                  validate: (val: number | null | undefined) => {
+                    if (val == null) return 'Port is required';
+                    return (
+                      (Number.isInteger(val) && val >= 1 && val <= 65535) || 'Port must be 1-65535'
+                    );
+                  },
+                }}
+              >
                 <InputNumber min={1} max={65535} style={{ width: 140 }} />
               </FormField>
-              <FormField name="outboundTag" label={t('pages.xray.sidecar.outboundTag')}>
+              <FormField
+                name="outboundTag"
+                label={t('pages.xray.sidecar.outboundTag')}
+                rules={{
+                  validate: (val: string) =>
+                    Boolean((val ?? '').trim()) || 'Outbound tag is required',
+                }}
+              >
                 <Input placeholder="usque-zt" />
               </FormField>
-              <FormField name="sni" label="SNI">
+              <FormField
+                name="sni"
+                label="SNI"
+                rules={{
+                  validate: (val: string) => {
+                    const trimmed = (val ?? '').trim();
+                    if (!trimmed) return 'SNI is required';
+                    return !/[\s/\\]/.test(trimmed) || 'Invalid SNI hostname';
+                  },
+                }}
+              >
                 <Input placeholder="zt-masque.cloudflareclient.com" />
               </FormField>
-              <FormField name="connectPort" label={t('pages.xray.usque.connectPort')}>
+              <FormField
+                name="connectPort"
+                label={t('pages.xray.usque.connectPort')}
+                rules={{
+                  validate: (val: number | null | undefined) => {
+                    if (val == null) return 'MASQUE port is required';
+                    return (
+                      (Number.isInteger(val) && val >= 1 && val <= 65535) ||
+                      'MASQUE port must be 1-65535'
+                    );
+                  },
+                }}
+              >
                 <Select
                   options={[
                     { value: 443, label: '443' },
@@ -691,16 +841,48 @@ export default function UsqueModal({ open, onClose, onSynced }: UsqueModalProps)
                   ]}
                 />
               </FormField>
-              <FormField name="endpointV4" label={t('pages.xray.usque.endpointV4')}>
+              <FormField
+                name="endpointV4"
+                label={t('pages.xray.usque.endpointV4')}
+                rules={{
+                  validate: (val: string) => {
+                    const trimmed = (val ?? '').trim();
+                    if (!trimmed) return true;
+                    return isValidIPv4(trimmed) || 'Endpoint IPv4 must be a valid IPv4 address';
+                  },
+                }}
+              >
                 <Input placeholder="162.159.198.1" />
               </FormField>
-              <FormField name="endpointV6" label={t('pages.xray.usque.endpointV6')}>
+              <FormField
+                name="endpointV6"
+                label={t('pages.xray.usque.endpointV6')}
+                rules={{
+                  validate: (val: string) => {
+                    const trimmed = (val ?? '').trim();
+                    if (!trimmed) return true;
+                    return isValidIPv6(trimmed) || 'Endpoint IPv6 must be a valid IPv6 address';
+                  },
+                }}
+              >
                 <Input placeholder="2606:4700:103::1" />
               </FormField>
               <FormField name="username" label={t('username')}>
                 <Input autoComplete="off" />
               </FormField>
-              <FormField name="password" label={t('password')}>
+              <FormField
+                name="password"
+                label={t('password')}
+                rules={{
+                  validate: (val: string) => {
+                    const hasUser = Boolean((methods.getValues('username') ?? '').trim());
+                    if (hasUser && !val && !state?.settings.hasPassword) {
+                      return 'Password is required when proxy username is configured';
+                    }
+                    return true;
+                  },
+                }}
+              >
                 <Input.Password
                   autoComplete="new-password"
                   placeholder={
