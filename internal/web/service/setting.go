@@ -222,6 +222,8 @@ var defaultValueMap = map[string]string{
 	"warpUpdateInterval":          "0",
 	"nord":                        "",
 	"pia":                         "",
+	"usque":                       "",
+	"heIpv6Pool":                  "",
 	"externalTrafficInformEnable": "false",
 	"externalTrafficInformURI":    "",
 
@@ -1414,6 +1416,22 @@ func (s *SettingService) GetPia() (string, error) {
 
 func (s *SettingService) SetPia(data string) error {
 	return s.setString("pia", data)
+}
+
+func (s *SettingService) GetUsque() (string, error) {
+	return s.getString("usque")
+}
+
+func (s *SettingService) SetUsque(data string) error {
+	return s.setString("usque", data)
+}
+
+func (s *SettingService) GetHeIpv6Pool() (string, error) {
+	return s.getString("heIpv6Pool")
+}
+
+func (s *SettingService) SetHeIpv6Pool(data string) error {
+	return s.setString("heIpv6Pool", data)
 }
 
 func (s *SettingService) GetExternalTrafficInformEnable() (bool, error) {

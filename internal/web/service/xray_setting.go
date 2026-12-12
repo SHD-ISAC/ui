@@ -540,3 +540,100 @@ func findApiRule(rules []map[string]any) int {
 	}
 	return -1
 }
+
+// TemplateOutboundTagPresent checks whether any given tag exists in xrayTemplateConfig outbounds.
+func (s *XraySettingService) TemplateOutboundTagPresent(tags ...string) (map[string]bool, error) {
+	present := make(map[string]bool, len(tags))
+	raw, err := s.GetXrayConfigTemplate()
+	if err != nil {
+		return present, err
+	}
+	raw = UnwrapXrayTemplateConfig(raw)
+	var tpl map[string]any
+	if err := json.Unmarshal([]byte(raw), &tpl); err != nil {
+		return present, err
+	}
+	outbounds, _ := tpl["outbounds"].([]any)
+	wanted := make(map[string]bool, len(tags))
+	for _, t := range tags {
+		wanted[t] = true
+	}
+	for _, ob := range outbounds {
+		if m, ok := ob.(map[string]any); ok {
+			if tag, _ := m["tag"].(string); wanted[tag] {
+				present[tag] = true
+			}
+		}
+	}
+	return present, nil
+}
+
+// UpsertTemplateOutbounds updates or appends outbound entries inside xrayTemplateConfig.
+func (s *XraySettingService) UpsertTemplateOutbounds(items []map[string]any, forbidFirst bool, guardedTags ...string) error {
+	if len(items) == 0 {
+		return common.NewError("no outbounds provided")
+	}
+	raw, err := s.GetXrayConfigTemplate()
+	if err != nil {
+		return err
+	}
+	raw = UnwrapXrayTemplateConfig(raw)
+	var tpl map[string]any
+	if err := json.Unmarshal([]byte(raw), &tpl); err != nil {
+		return common.NewError("invalid xray template json:", err)
+	}
+
+	outbounds, _ := tpl["outbounds"].([]any)
+	guarded := make(map[string]bool, len(guardedTags)+len(items))
+	for _, t := range guardedTags {
+		if t != "" {
+			guarded[t] = true
+		}
+	}
+	for _, item := range items {
+		if t, _ := item["tag"].(string); t != "" {
+			guarded[t] = true
+		}
+	}
+
+	if forbidFirst {
+		if len(outbounds) == 0 {
+			return common.NewError("refusing to insert pure-IPv6 outbound as outbounds[0]; configure a primary default outbound first")
+		}
+		if first, ok := outbounds[0].(map[string]any); ok {
+			firstTag, _ := first["tag"].(string)
+			if guarded[firstTag] {
+				return common.NewError("outbounds[0] must not be a pure-IPv6 HE outbound; reorder a primary outbound to index 0 first")
+			}
+		}
+	}
+
+	for _, item := range items {
+		tag, _ := item["tag"].(string)
+		replaced := false
+		for i, existing := range outbounds {
+			if forbidFirst && i == 0 {
+				continue
+			}
+			m, ok := existing.(map[string]any)
+			if !ok {
+				continue
+			}
+			if curTag, _ := m["tag"].(string); curTag == tag {
+				outbounds[i] = item
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			outbounds = append(outbounds, item)
+		}
+	}
+
+	tpl["outbounds"] = outbounds
+	encoded, err := json.MarshalIndent(tpl, "", "  ")
+	if err != nil {
+		return err
+	}
+	return s.SaveXraySetting(string(encoded))
+}

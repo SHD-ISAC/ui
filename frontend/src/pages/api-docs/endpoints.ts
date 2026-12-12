@@ -2744,6 +2744,88 @@ export const sections: readonly Section[] = [
       },
       {
         method: 'POST',
+        path: '/panel/api/xray/usque/:action',
+        summary: 'Manage Cloudflare Zero Trust MASQUE (usque) sidecar integration.',
+        params: [
+          {
+            name: 'action',
+            in: 'path',
+            type: 'string',
+            desc: 'data — return redacted state and device metadata. save — validate and save sidecar settings. register — run one-time registration with optional JWT (never stored). enroll — re-enroll device key or rename. scout — probe MASQUE endpoints. applyEndpoint — apply a scout endpoint and port. start/stop/restart — control child process. probe — check loopback SOCKS5 handshake/RTT. logs — read recent redacted logs. syncOutbound — upsert loopback SOCKS outbound in Xray template.',
+          },
+          {
+            name: 'enabled',
+            in: 'body',
+            type: 'boolean',
+            desc: 'Enable managed usque sidecar (used when action=save).',
+            optional: true,
+          },
+          {
+            name: 'mode',
+            in: 'body',
+            type: 'string',
+            desc: 'Sidecar proxy mode: socks (default dual-stack) or l4-socks (TCP-only).',
+            optional: true,
+          },
+          {
+            name: 'port',
+            in: 'body',
+            type: 'integer',
+            desc: 'Loopback SOCKS5 listen port on 127.0.0.1 (default 10810).',
+            optional: true,
+          },
+          {
+            name: 'jwt',
+            in: 'body',
+            type: 'string',
+            desc: 'One-time Zero Trust JWT used only during action=register and never stored.',
+            optional: true,
+          },
+        ],
+      },
+      {
+        method: 'POST',
+        path: '/panel/api/xray/he-ipv6/:action',
+        summary: 'Manage Hurricane Electric 6in4 IPv6 pool (he-ipv6-pool) sidecar integration.',
+        params: [
+          {
+            name: 'action',
+            in: 'path',
+            type: 'string',
+            desc: 'data — return redacted config, CAP_NET_RAW/sit preflight and status. save — save tunnel config and 0600 runtime JSON. rotatePassword — generate new strong proxy password. start/stop/restart — control child process after preflight. probe — check loopback SOCKS5 handshake/RTT. logs — read recent redacted logs. syncOutbound — append preset pure-IPv6 SOCKS outbounds after outbounds[0].',
+          },
+          {
+            name: 'serverIpv4',
+            in: 'body',
+            type: 'string',
+            desc: 'Hurricane Electric tunnel server IPv4 address.',
+            optional: true,
+          },
+          {
+            name: 'prefixes',
+            in: 'body',
+            type: 'array',
+            desc: 'Routed IPv6 prefixes (/64 or /48).',
+            optional: true,
+          },
+          {
+            name: 'port',
+            in: 'body',
+            type: 'integer',
+            desc: 'Loopback SOCKS5 listen port on 127.0.0.1 (default 10800).',
+            optional: true,
+          },
+          {
+            name: 'presets',
+            in: 'body',
+            type: 'array',
+            desc: 'Outbound presets to sync when action=syncOutbound (sticky, cidr64, rotate).',
+            optional: true,
+          },
+        ],
+      },
+      {
+        method: 'POST',
         path: '/panel/api/xray/resetOutboundsTraffic',
         summary: 'Reset traffic counters for a specific outbound by tag.',
         params: [

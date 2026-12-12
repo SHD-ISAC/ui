@@ -36,7 +36,7 @@ import {
   detectBalancerCycles,
 } from './balancers/balancer-loopback';
 import { DnsTab } from './dns';
-import { WarpModal, NordModal, PiaModal } from './overrides';
+import { WarpModal, NordModal, PiaModal, UsqueModal, HeIpv6Modal } from './overrides';
 import './XrayPage.css';
 
 const SECTION_SLUGS = ['basic', 'routing', 'outbound', 'balancer', 'dns', 'advanced'];
@@ -83,6 +83,8 @@ export default function XrayPage() {
   const [warpOpen, setWarpOpen] = useState(false);
   const [nordOpen, setNordOpen] = useState(false);
   const [piaOpen, setPiaOpen] = useState(false);
+  const [usqueOpen, setUsqueOpen] = useState(false);
+  const [heIpv6Open, setHeIpv6Open] = useState(false);
   const [advSettings, setAdvSettings] = useState<AdvKey>('xraySetting');
   const location = useLocation();
   const navigate = useNavigate();
@@ -253,6 +255,8 @@ export default function XrayPage() {
             onShowWarp={() => setWarpOpen(true)}
             onShowNord={() => setNordOpen(true)}
             onShowPia={() => setPiaOpen(true)}
+            onShowUsque={() => setUsqueOpen(true)}
+            onShowHeIpv6={() => setHeIpv6Open(true)}
             onRefreshXrayData={fetchAll}
           />
         );
@@ -389,6 +393,8 @@ export default function XrayPage() {
           onAddOutbound={onAddOutbound}
           onResetOutbound={onResetOutbound}
         />
+        <UsqueModal open={usqueOpen} onClose={() => setUsqueOpen(false)} onSynced={fetchAll} />
+        <HeIpv6Modal open={heIpv6Open} onClose={() => setHeIpv6Open(false)} onSynced={fetchAll} />
       </Layout>
     </ConfigProvider>
   );

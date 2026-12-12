@@ -1,7 +1,10 @@
 name: No-Sponsor Linux Release
+
 on:
   push:
-    branches: [no-sponsor]
+    branches:
+      - no-sponsor
+      - no-sponsor-sidecars
     paths:
       - "**.go"
       - "go.mod"
@@ -9,23 +12,25 @@ on:
       - ".nvmrc"
       - "frontend/**"
       - "scripts/update-no-sponsor.sh"
+      - "x-ui.sh"
       - ".github/workflows/no-sponsor.yml"
   workflow_dispatch:
+
 permissions:
   contents: read
+
 concurrency:
-  group: no-sponsor-release
+  group: no-sponsor-release-${{ github.ref }}
   cancel-in-progress: false
+
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
+  verify:
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          fetch-depth: 0
+          persist-credentials: false
       - name: Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
@@ -42,46 +47,176 @@ jobs:
         run: |
           npm ci
           npm run build
-      - name: Test opt-out
+      - name: Vet and test sidecar and no-sponsor packages
         env:
           CGO_ENABLED: "1"
-        run: go test -shuffle=on -count=1 ./internal/config ./internal/web/service/panel
-      - name: Build static linux-amd64
+        run: |
+          go vet ./...
+          go test -race -shuffle=on -count=1 ./internal/sidecar ./internal/config ./internal/web/service/panel ./internal/web/service/integration ./internal/web/controller
+
+  build-xui:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+      - name: Build static linux-${{ matrix.arch }}
         env:
           CGO_ENABLED: "1"
           CC: musl-gcc
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y musl-tools
+          sudo apt-get install -y musl-tools binutils
+          build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           go build -trimpath -buildvcs=true \
-            -ldflags="-w -s -linkmode external -extldflags '-static' -X github.com/mhsanaei/3x-ui/v3/internal/config.buildCommit=${GITHUB_SHA:0:8} -X github.com/mhsanaei/3x-ui/v3/internal/config.buildDate=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            -ldflags="-w -s -linkmode external -extldflags '-static' -X github.com/mhsanaei/3x-ui/v3/internal/config.buildCommit=${GITHUB_SHA:0:8} -X github.com/mhsanaei/3x-ui/v3/internal/config.buildDate=${build_date}" \
             -o x-ui .
           test -x x-ui
           if readelf -l x-ui | grep -q INTERP; then
             echo "Binary is dynamically linked; refusing to publish" >&2
             exit 1
           fi
-          tar -czf x-ui-linux-amd64.tar.gz x-ui
-          sha256sum x-ui-linux-amd64.tar.gz > x-ui-linux-amd64.tar.gz.sha256
+          mkdir -p dist
+          asset="x-ui-linux-${{ matrix.arch }}.tar.gz"
+          tar -czf "dist/${asset}" x-ui
+          (cd dist && sha256sum "${asset}" > "${asset}.sha256")
+      - name: Upload panel artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: x-ui-linux-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+
+  build-he-ipv6-pool:
+    needs: verify
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - name: Go 1.25.x for gVisor compatibility
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: "1.25.x"
+          cache: false
+      - name: Checkout and verify pinned he-ipv6-pool commit
+        run: |
+          set -euo pipefail
+          pinned_sha="023ec5e9a45df04012cf0dc39ed0c69131b49cd5"
+          git clone https://gitlab.com/x6nux/he-ipv6-pool.git he-src
+          cd he-src
+          git checkout --detach "${pinned_sha}"
+          test "$(git rev-parse HEAD)" = "${pinned_sha}"
+      - name: Build static he-ipv6-pool linux-${{ matrix.arch }}
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          bin="he-ipv6-pool-linux-${{ matrix.arch }}"
+          (
+            cd he-src
+            go build -trimpath -ldflags="-w -s -X main.version=0.3.1" -o "../dist/${bin}" .
+          )
+          test -s "dist/${bin}"
+          tar -C dist -czf "dist/${bin}.tar.gz" "${bin}"
+          rm -f "dist/${bin}"
+          (cd dist && sha256sum "${bin}.tar.gz" > "${bin}.tar.gz.sha256")
+      - name: Upload he-ipv6-pool artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: he-ipv6-pool-linux-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+
+  package-scripts:
+    needs: verify
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Lint and package updater scripts
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+          shellcheck --severity=error x-ui.sh scripts/update-no-sponsor.sh
+          mkdir -p dist
+          tar -czf dist/no-sponsor-scripts.tar.gz x-ui.sh scripts/update-no-sponsor.sh
+          (cd dist && sha256sum no-sponsor-scripts.tar.gz > no-sponsor-scripts.tar.gz.sha256)
+      - name: Upload scripts artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: no-sponsor-scripts
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: [build-xui, build-he-ipv6-pool, package-scripts]
+    if: github.ref == 'refs/heads/no-sponsor' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - name: Download build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: release-assets
+          merge-multiple: true
       - name: Publish immutable no-sponsor release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          (cd release-assets && sha256sum *.tar.gz > SHA256SUMS)
           tag="no-sponsor-${GITHUB_SHA}"
           short="${GITHUB_SHA:0:8}"
-          notes="Build from no-sponsor commit ${GITHUB_SHA}. Binary-only; Xray and existing config are not changed. Opt out using XUI_DISABLE_SPONSOR=true."
-          # Never move published tags. Protected tags may be created, but not rewritten.
+          notes="Build from no-sponsor commit ${GITHUB_SHA}. Includes dual-arch static x-ui, verified he-ipv6-pool sidecar packages, and updater scripts. Opt out sponsor banners/web self-update with XUI_DISABLE_SPONSOR=true."
           if ! git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null 2>&1; then
             git tag "${tag}" "${GITHUB_SHA}"
             git push origin "refs/tags/${tag}"
           fi
           if gh release view "${tag}" >/dev/null 2>&1; then
-            # Re-runs for an existing immutable commit should not mutate its release.
             echo "Release ${tag} already exists; leaving immutable assets unchanged"
           else
-            gh release create "${tag}" x-ui-linux-amd64.tar.gz x-ui-linux-amd64.tar.gz.sha256 \
+            gh release create "${tag}" release-assets/* \
               --target "${GITHUB_SHA}" --prerelease --latest=false \
               --title "No-Sponsor ${short}" --notes "${notes}"
           fi

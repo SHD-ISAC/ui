@@ -139,19 +139,46 @@ install() {
     fi
 }
 
+run_no_sponsor_updater() {
+    local local_updater="${xui_folder}/update-no-sponsor.sh"
+    if [[ -x "${local_updater}" ]]; then
+        bash "${local_updater}" "$@"
+        return $?
+    fi
+    local tmp_updater
+    tmp_updater="$(mktemp /tmp/update-no-sponsor.XXXXXX.sh)" || return 1
+    if curl -fsSL -o "${tmp_updater}" "https://raw.githubusercontent.com/SHD-ISAC/ui/no-sponsor/scripts/update-no-sponsor.sh"; then
+        bash "${tmp_updater}" "$@"
+        local rc=$?
+        rm -f "${tmp_updater}"
+        return $rc
+    fi
+    rm -f "${tmp_updater}"
+    return 1
+}
+
 update() {
-    confirm "This function will update all x-ui components to the latest version, and the data will not be lost. Do you want to continue?" "y"
-    if [[ $? != 0 ]]; then
-        LOGE "Cancelled"
-        if [[ $# == 0 ]]; then
+    local interactive=0
+    local -a args=()
+    if [[ $# -eq 0 ]]; then
+        interactive=1
+        confirm "This function will update the panel from SHD-ISAC/ui, preserving data and sidecar configs. Do you want to continue?" "y"
+        if [[ $? != 0 ]]; then
+            LOGE "Cancelled"
+            before_show_menu
+            return 0
+        fi
+    else
+        [[ "$1" == "0" ]] && shift
+        args=("$@")
+    fi
+    run_no_sponsor_updater "${args[@]}"
+    if [[ $? == 0 ]]; then
+        LOGI "Update is complete, Panel has automatically restarted "
+        if [[ $interactive -eq 1 ]]; then
             before_show_menu
         fi
         return 0
-    fi
-    bash <(curl -Ls https://raw.githubusercontent.com/MHSanaei/3x-ui/main/update.sh)
-    if [[ $? == 0 ]]; then
-        LOGI "Update is complete, Panel has automatically restarted "
-        before_show_menu
     fi
 }
 
@@ -3911,7 +3938,8 @@ if [[ $# -gt 0 ]]; then
             setup_fail2ban_for_lifecycle "${2:-update}"
             ;;
         "update")
-            check_install 0 && update 0
+            shift
+            check_install 0 && update 0 "$@"
             ;;
         "update-dev")
             check_install 0 && update_dev 0

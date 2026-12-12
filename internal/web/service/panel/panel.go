@@ -3,6 +3,7 @@ package panel
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -32,13 +33,16 @@ type PanelService struct{}
 // On the dev channel the version fields carry a "dev+<sha>" label and the commit
 // fields hold the short SHAs that drive the update-available decision.
 type PanelUpdateInfo struct {
-	Channel         string `json:"channel"`
-	CurrentVersion  string `json:"currentVersion"`
-	LatestVersion   string `json:"latestVersion"`
-	CurrentCommit   string `json:"currentCommit,omitempty"`
-	LatestCommit    string `json:"latestCommit,omitempty"`
-	UpdateAvailable bool   `json:"updateAvailable"`
+	Channel            string `json:"channel"`
+	CurrentVersion     string `json:"currentVersion"`
+	LatestVersion      string `json:"latestVersion"`
+	CurrentCommit      string `json:"currentCommit,omitempty"`
+	LatestCommit       string `json:"latestCommit,omitempty"`
+	UpdateAvailable    bool   `json:"updateAvailable"`
+	SelfUpdateDisabled bool   `json:"selfUpdateDisabled,omitempty"`
 }
+
+var errWebSelfUpdateDisabled = errors.New("web panel self-update is disabled in this no-sponsor fork; run sudo x-ui update")
 
 const (
 	panelUpdaterURL      = "https://raw.githubusercontent.com/MHSanaei/3x-ui/main/update.sh"
@@ -131,6 +135,16 @@ func (s *PanelService) RestartPanel(delay time.Duration) error {
 // is enabled on a dev build it compares commits against the rolling dev release;
 // otherwise it compares versions against the latest stable tag.
 func (s *PanelService) GetUpdateInfo() (*PanelUpdateInfo, error) {
+	if config.IsSponsorDisabled() {
+		ver := config.GetPanelVersion()
+		return &PanelUpdateInfo{
+			Channel:            "no-sponsor",
+			CurrentVersion:     ver,
+			LatestVersion:      ver,
+			UpdateAvailable:    false,
+			SelfUpdateDisabled: true,
+		}, nil
+	}
 	if devChannelActive() {
 		return getDevUpdateInfo()
 	}
@@ -215,6 +229,9 @@ func (s *PanelService) GetUpdateStatus() *PanelUpdateStatus {
 }
 
 func (s *PanelService) startUpdate(useDev bool) (int64, error) {
+	if config.IsSponsorDisabled() {
+		return 0, errWebSelfUpdateDisabled
+	}
 	runID := time.Now().UnixNano()
 	if !acquireUpdateSlot(runID) {
 		return 0, fmt.Errorf("a panel update is already in progress")

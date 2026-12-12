@@ -29,6 +29,8 @@ type XraySettingController struct {
 	WarpService                 integration.WarpService
 	NordService                 integration.NordService
 	PiaService                  integration.PiaService
+	UsqueService                integration.UsqueService
+	HeIpv6Service               integration.HeIpv6Service
 	OutboundSubscriptionService service.OutboundSubscriptionService
 	GeodataService              service.GeodataService
 }
@@ -51,6 +53,8 @@ func (a *XraySettingController) initRouter(g *gin.RouterGroup) {
 	g.POST("/warp/:action", a.warp)
 	g.POST("/nord/:action", a.nord)
 	g.POST("/pia/:action", a.pia)
+	g.POST("/usque/:action", a.usque)
+	g.POST("/he-ipv6/:action", a.heIpv6)
 	g.POST("/update", a.updateSetting)
 	g.POST("/resetOutboundsTraffic", a.resetOutboundsTraffic)
 	g.POST("/testOutbound", a.testOutbound)
@@ -280,6 +284,143 @@ func (a *XraySettingController) pia(c *gin.Context) {
 		return
 	}
 	jsonObj(c, resp, nil)
+}
+
+func bindSidecarInput(c *gin.Context, dst any) error {
+	if c.Request == nil || c.Request.ContentLength == 0 {
+		return nil
+	}
+	return c.ShouldBind(dst)
+}
+
+func splitCommaOrNewline(items []string) []string {
+	var out []string
+	for _, item := range items {
+		for _, part := range strings.FieldsFunc(item, func(r rune) bool {
+			return r == ',' || r == '\n' || r == '\r'
+		}) {
+			if s := strings.TrimSpace(part); s != "" {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
+func (a *XraySettingController) usque(c *gin.Context) {
+	action := c.Param("action")
+	var resp any
+	var err error
+	switch action {
+	case "data":
+		resp, err = a.UsqueService.GetState()
+	case "save":
+		var in integration.UsqueSaveInput
+		if err = bindSidecarInput(c, &in); err == nil {
+			resp, err = a.UsqueService.Save(in)
+		}
+	case "register":
+		var in struct {
+			JWT        string `json:"jwt" form:"jwt"`
+			DeviceName string `json:"deviceName" form:"deviceName"`
+			AcceptTOS  bool   `json:"acceptTos" form:"acceptTos"`
+		}
+		if err = bindSidecarInput(c, &in); err == nil {
+			resp, err = a.UsqueService.Register(in.JWT, in.DeviceName, in.AcceptTOS)
+		}
+	case "enroll":
+		var in struct {
+			DeviceName string `json:"deviceName" form:"deviceName"`
+			RegenKey   bool   `json:"regenKey" form:"regenKey"`
+		}
+		if err = bindSidecarInput(c, &in); err == nil {
+			resp, err = a.UsqueService.Enroll(in.DeviceName, in.RegenKey)
+		}
+	case "scout":
+		var in integration.UsqueScoutInput
+		if err = bindSidecarInput(c, &in); err == nil {
+			resp, err = a.UsqueService.Scout(in)
+		}
+	case "applyEndpoint":
+		var in struct {
+			Endpoint string `json:"endpoint" form:"endpoint"`
+			UseHTTP2 bool   `json:"useHTTP2" form:"useHTTP2"`
+		}
+		if err = bindSidecarInput(c, &in); err == nil {
+			resp, err = a.UsqueService.ApplyScoutEndpoint(in.Endpoint, in.UseHTTP2)
+		}
+	case "start":
+		resp, err = a.UsqueService.Start()
+	case "stop":
+		resp, err = a.UsqueService.Stop()
+	case "restart":
+		if err = a.UsqueService.Restart(); err == nil {
+			resp, err = a.UsqueService.GetState()
+		}
+	case "probe":
+		resp, err = a.UsqueService.Probe()
+	case "logs":
+		limit, _ := strconv.Atoi(c.DefaultQuery("limit", c.DefaultPostForm("limit", "100")))
+		resp = a.UsqueService.Logs(limit)
+	case "syncOutbound":
+		var addr string
+		addr, err = a.UsqueService.SyncOutbound()
+		if err == nil {
+			a.XrayService.SetToNeedRestart()
+			resp = map[string]string{"address": addr}
+		}
+	default:
+		jsonMsg(c, "unknown action", common.NewError("unknown action"))
+		return
+	}
+	jsonObj(c, resp, err)
+}
+
+func (a *XraySettingController) heIpv6(c *gin.Context) {
+	action := c.Param("action")
+	var resp any
+	var err error
+	switch action {
+	case "data":
+		resp, err = a.HeIpv6Service.GetState()
+	case "save":
+		var in integration.HeIpv6SaveInput
+		if err = bindSidecarInput(c, &in); err == nil {
+			in.Prefixes = splitCommaOrNewline(in.Prefixes)
+			resp, err = a.HeIpv6Service.Save(in)
+		}
+	case "rotatePassword":
+		resp, err = a.HeIpv6Service.RotatePassword()
+	case "start":
+		resp, err = a.HeIpv6Service.Start()
+	case "stop":
+		resp, err = a.HeIpv6Service.Stop()
+	case "restart":
+		if err = a.HeIpv6Service.Restart(); err == nil {
+			resp, err = a.HeIpv6Service.GetState()
+		}
+	case "probe":
+		resp, err = a.HeIpv6Service.Probe()
+	case "logs":
+		limit, _ := strconv.Atoi(c.DefaultQuery("limit", c.DefaultPostForm("limit", "100")))
+		resp = a.HeIpv6Service.Logs(limit)
+	case "syncOutbound":
+		var in struct {
+			Presets []string `json:"presets" form:"presets"`
+		}
+		if err = bindSidecarInput(c, &in); err == nil {
+			var tags []string
+			tags, err = a.HeIpv6Service.SyncOutbounds(splitCommaOrNewline(in.Presets))
+			if err == nil {
+				a.XrayService.SetToNeedRestart()
+				resp = map[string]any{"tags": tags}
+			}
+		}
+	default:
+		jsonMsg(c, "unknown action", common.NewError("unknown action"))
+		return
+	}
+	jsonObj(c, resp, err)
 }
 
 // getOutboundsTraffic retrieves the traffic statistics for outbounds.
