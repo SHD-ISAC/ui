@@ -55,3 +55,4 @@ sudo x-ui update --tag no-sponsor-<40-character commit SHA>
 ```
 
 If rolling back across database schema changes, also restore the matching `/etc/x-ui` snapshot tarball from `/root/x-ui-no-sponsor-backups/`.
+
