@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -26,7 +27,7 @@ const (
 	defaultUsqueTag  = "usque-zt"
 )
 
-// UsqueSettings stores non-runtime configuration for the usque sidecar in SQLite.
+// UsqueSettings stores non-runtime configuration and raw device config backup for usque in SQLite.
 type UsqueSettings struct {
 	Enabled         bool   `json:"enabled"`
 	Mode            string `json:"mode"`
@@ -44,6 +45,7 @@ type UsqueSettings struct {
 	NoTunnelIPv4    bool   `json:"noTunnelIPv4"`
 	NoTunnelIPv6    bool   `json:"noTunnelIPv6"`
 	OutboundTag     string `json:"outboundTag"`
+	DeviceConfigRaw string `json:"deviceConfigRaw,omitempty"`
 }
 
 // UsqueSaveInput represents user-submitted settings without returning stored secrets.
@@ -264,48 +266,159 @@ func validateUsqueSettings(cfg *UsqueSettings) error {
 	return nil
 }
 
-func readUsqueDiskConfig(path string) (*usqueDiskConfig, error) {
-	data, err := os.ReadFile(path)
+func (s *UsqueService) saveSettingsDB(cfg UsqueSettings) error {
+	encoded, err := json.Marshal(cfg)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	var dc usqueDiskConfig
-	if err := json.Unmarshal(data, &dc); err != nil {
-		return nil, err
-	}
-	return &dc, nil
+	return s.SetUsque(string(encoded))
 }
 
-func applyUsqueEndpointOverrides(path string, endpointV4, endpointV6 string) error {
-	if endpointV4 == "" && endpointV6 == "" {
-		return nil
+func usqueSecrets(cfg UsqueSettings) []string {
+	var secrets []string
+	if cfg.Password != "" {
+		secrets = append(secrets, cfg.Password)
 	}
-	dc, err := readUsqueDiskConfig(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
+	if strings.TrimSpace(cfg.DeviceConfigRaw) != "" {
+		var dc usqueDiskConfig
+		if json.Unmarshal([]byte(cfg.DeviceConfigRaw), &dc) == nil {
+			if dc.PrivateKey != "" {
+				secrets = append(secrets, dc.PrivateKey)
+			}
+			if dc.AccessToken != "" {
+				secrets = append(secrets, dc.AccessToken)
+			}
 		}
-		return err
+	}
+	return secrets
+}
+
+// applyEndpointOverridesJSON updates endpoint keys on raw usque JSON without stripping unknown fields.
+func applyEndpointOverridesJSON(raw []byte, endpointV4, endpointV6 string) ([]byte, bool, error) {
+	if endpointV4 == "" && endpointV6 == "" {
+		return raw, false, nil
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, false, common.NewError("usque device config is invalid JSON")
+	}
+	if doc == nil {
+		return raw, false, nil
 	}
 	changed := false
-	if endpointV4 != "" && dc.EndpointV4 != endpointV4 {
-		dc.EndpointV4 = endpointV4
-		dc.EndpointH2V4 = endpointV4
-		changed = true
+	if endpointV4 != "" {
+		if cur, _ := doc["endpoint_v4"].(string); cur != endpointV4 {
+			doc["endpoint_v4"] = endpointV4
+			changed = true
+		}
+		if curH2, _ := doc["endpoint_h2_v4"].(string); curH2 != endpointV4 {
+			doc["endpoint_h2_v4"] = endpointV4
+			changed = true
+		}
 	}
-	if endpointV6 != "" && dc.EndpointV6 != endpointV6 {
-		dc.EndpointV6 = endpointV6
-		dc.EndpointH2V6 = endpointV6
-		changed = true
+	if endpointV6 != "" {
+		if cur, _ := doc["endpoint_v6"].(string); cur != endpointV6 {
+			doc["endpoint_v6"] = endpointV6
+			changed = true
+		}
+		if curH2, _ := doc["endpoint_h2_v6"].(string); curH2 != endpointV6 {
+			doc["endpoint_h2_v6"] = endpointV6
+			changed = true
+		}
 	}
 	if !changed {
-		return nil
+		return raw, false, nil
 	}
-	encoded, err := json.MarshalIndent(dc, "", "  ")
+	encoded, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
-		return err
+		return nil, false, err
 	}
-	return sidecar.WritePrivateFile(path, append(encoded, '\n'))
+	return append(encoded, '\n'), true, nil
+}
+
+func ensurePrivateFileMode(path string) {
+	if info, err := os.Stat(path); err == nil && info.Mode().Perm() != 0o600 {
+		_ = os.Chmod(path, 0o600)
+	}
+}
+
+// captureUsqueDiskToDB reads the usque CLI-generated config.json, applies endpoint overrides, and persists it to SQLite.
+func (s *UsqueService) captureUsqueDiskToDB(cfg *UsqueSettings, cfgPath string) ([]byte, error) {
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return nil, err
+	}
+	if len(bytes.TrimSpace(raw)) == 0 || !json.Valid(raw) {
+		return nil, common.NewError("usque device config on disk is invalid JSON")
+	}
+	updated, changed, err := applyEndpointOverridesJSON(raw, cfg.EndpointV4, cfg.EndpointV6)
+	if err != nil {
+		return nil, err
+	}
+	if changed {
+		if err := sidecar.WritePrivateFile(cfgPath, updated); err != nil {
+			return nil, err
+		}
+		raw = updated
+	} else {
+		ensurePrivateFileMode(cfgPath)
+	}
+	cfg.DeviceConfigRaw = string(raw)
+	if err := s.saveSettingsDB(*cfg); err != nil {
+		return nil, err
+	}
+	return raw, nil
+}
+
+// syncUsqueDiskConfig keeps SQLite DeviceConfigRaw authoritative over disk config.json, with lazy backfill for legacy nodes.
+func (s *UsqueService) syncUsqueDiskConfig(cfg *UsqueSettings, cfgPath string, requireConfig bool) ([]byte, error) {
+	if strings.TrimSpace(cfg.DeviceConfigRaw) != "" {
+		desired := []byte(cfg.DeviceConfigRaw)
+		if !json.Valid(desired) {
+			return nil, common.NewError("stored usque device config is invalid JSON")
+		}
+		updated, changed, err := applyEndpointOverridesJSON(desired, cfg.EndpointV4, cfg.EndpointV6)
+		if err != nil {
+			return nil, err
+		}
+		if changed {
+			desired = updated
+			cfg.DeviceConfigRaw = string(desired)
+			if err := s.saveSettingsDB(*cfg); err != nil {
+				return nil, err
+			}
+		}
+		diskBytes, readErr := os.ReadFile(cfgPath)
+		if readErr != nil || !bytes.Equal(diskBytes, desired) {
+			if err := sidecar.WritePrivateFile(cfgPath, desired); err != nil {
+				return nil, err
+			}
+		} else {
+			ensurePrivateFileMode(cfgPath)
+		}
+		return desired, nil
+	}
+
+	diskBytes, readErr := os.ReadFile(cfgPath)
+	if readErr != nil {
+		if errors.Is(readErr, os.ErrNotExist) {
+			if requireConfig {
+				return nil, common.NewError("usque device config missing; register first")
+			}
+			return nil, nil
+		}
+		if !requireConfig {
+			return nil, nil
+		}
+		return nil, readErr
+	}
+	if len(bytes.TrimSpace(diskBytes)) == 0 || !json.Valid(diskBytes) {
+		if !requireConfig {
+			return nil, nil
+		}
+		return nil, common.NewError("usque device config on disk is invalid JSON")
+	}
+	return s.captureUsqueDiskToDB(cfg, cfgPath)
 }
 
 // GetState returns the redacted settings, device summary, and supervisor status.
@@ -320,16 +433,19 @@ func (s *UsqueService) GetState() (*UsqueStateView, error) {
 	}
 
 	var dev UsqueDeviceView
-	if dc, readErr := readUsqueDiskConfig(cfgPath); readErr == nil {
-		dev = UsqueDeviceView{
-			Registered:   true,
-			DeviceID:     dc.ID,
-			IPv4:         dc.IPv4,
-			IPv6:         dc.IPv6,
-			EndpointV4:   dc.EndpointV4,
-			EndpointV6:   dc.EndpointV6,
-			EndpointH2V4: dc.EndpointH2V4,
-			EndpointH2V6: dc.EndpointH2V6,
+	if rawBytes, syncErr := s.syncUsqueDiskConfig(&cfg, cfgPath, false); syncErr == nil && len(rawBytes) > 0 {
+		var dc usqueDiskConfig
+		if json.Unmarshal(rawBytes, &dc) == nil {
+			dev = UsqueDeviceView{
+				Registered:   true,
+				DeviceID:     dc.ID,
+				IPv4:         dc.IPv4,
+				IPv6:         dc.IPv6,
+				EndpointV4:   dc.EndpointV4,
+				EndpointV6:   dc.EndpointV6,
+				EndpointH2V4: dc.EndpointH2V4,
+				EndpointH2V6: dc.EndpointH2V6,
+			}
 		}
 	}
 
@@ -368,6 +484,14 @@ func (s *UsqueService) Save(input UsqueSaveInput) (*UsqueStateView, error) {
 	if err != nil {
 		return nil, err
 	}
+	cfgPath, err := usqueConfigPath()
+	if err != nil {
+		return nil, err
+	}
+	if _, syncErr := s.syncUsqueDiskConfig(&cur, cfgPath, false); syncErr != nil {
+		return nil, syncErr
+	}
+
 	next := UsqueSettings{
 		Enabled:         input.Enabled,
 		Mode:            input.Mode,
@@ -385,6 +509,7 @@ func (s *UsqueService) Save(input UsqueSaveInput) (*UsqueStateView, error) {
 		NoTunnelIPv4:    input.NoTunnelIPv4,
 		NoTunnelIPv6:    input.NoTunnelIPv6,
 		OutboundTag:     input.OutboundTag,
+		DeviceConfigRaw: cur.DeviceConfigRaw,
 	}
 	if input.ClearPassword {
 		next.Password = ""
@@ -396,19 +521,17 @@ func (s *UsqueService) Save(input UsqueSaveInput) (*UsqueStateView, error) {
 		return nil, err
 	}
 
-	encoded, err := json.Marshal(next)
-	if err != nil {
-		return nil, err
+	if strings.TrimSpace(next.DeviceConfigRaw) != "" {
+		updated, _, applyErr := applyEndpointOverridesJSON([]byte(next.DeviceConfigRaw), next.EndpointV4, next.EndpointV6)
+		if applyErr != nil {
+			return nil, applyErr
+		}
+		next.DeviceConfigRaw = string(updated)
+		if err := sidecar.WritePrivateFile(cfgPath, updated); err != nil {
+			return nil, err
+		}
 	}
-	if err := s.SetUsque(string(encoded)); err != nil {
-		return nil, err
-	}
-
-	cfgPath, err := usqueConfigPath()
-	if err != nil {
-		return nil, err
-	}
-	if err := applyUsqueEndpointOverrides(cfgPath, next.EndpointV4, next.EndpointV6); err != nil {
+	if err := s.saveSettingsDB(next); err != nil {
 		return nil, err
 	}
 
@@ -455,13 +578,14 @@ func (s *UsqueService) Register(jwt, deviceName string, acceptTOS bool) (*UsqueS
 	if _, _, err := runUsqueOneShot(context.Background(), binPath, args, "", secrets, 45*time.Second); err != nil {
 		return nil, err
 	}
-	if _, err := os.Stat(cfgPath); err == nil {
-		_ = os.Chmod(cfgPath, 0o600)
-	}
+	ensurePrivateFileMode(cfgPath)
 
 	cfg, err := s.loadSettings()
-	if err == nil {
-		_ = applyUsqueEndpointOverrides(cfgPath, cfg.EndpointV4, cfg.EndpointV6)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.captureUsqueDiskToDB(&cfg, cfgPath); err != nil {
+		return nil, err
 	}
 	return s.GetState()
 }
@@ -476,8 +600,12 @@ func (s *UsqueService) Enroll(deviceName string, regenKey bool) (*UsqueStateView
 	if err != nil {
 		return nil, err
 	}
-	if _, err := os.Stat(cfgPath); err != nil {
-		return nil, common.NewError("usque device config not found; register first")
+	cfg, err := s.loadSettings()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.syncUsqueDiskConfig(&cfg, cfgPath, true); err != nil {
+		return nil, err
 	}
 
 	args := []string{"-c", cfgPath, "enroll"}
@@ -487,17 +615,16 @@ func (s *UsqueService) Enroll(deviceName string, regenKey bool) (*UsqueStateView
 	if regenKey {
 		args = append(args, "-r")
 	}
-	if _, _, err := runUsqueOneShot(context.Background(), binPath, args, "", nil, 45*time.Second); err != nil {
+	if _, _, err := runUsqueOneShot(context.Background(), binPath, args, "", usqueSecrets(cfg), 45*time.Second); err != nil {
 		return nil, err
 	}
-	_ = os.Chmod(cfgPath, 0o600)
+	ensurePrivateFileMode(cfgPath)
 
-	cfg, err := s.loadSettings()
-	if err == nil {
-		_ = applyUsqueEndpointOverrides(cfgPath, cfg.EndpointV4, cfg.EndpointV6)
-		if cfg.Enabled {
-			_ = s.Restart()
-		}
+	if _, err := s.captureUsqueDiskToDB(&cfg, cfgPath); err != nil {
+		return nil, err
+	}
+	if cfg.Enabled {
+		_ = s.Restart()
 	}
 	return s.GetState()
 }
@@ -512,8 +639,12 @@ func (s *UsqueService) Scout(input UsqueScoutInput) ([]UsqueScoutCandidate, erro
 	if err != nil {
 		return nil, err
 	}
-	if _, err := os.Stat(cfgPath); err != nil {
-		return nil, common.NewError("usque device config not found; register first")
+	cfg, err := s.loadSettings()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.syncUsqueDiskConfig(&cfg, cfgPath, true); err != nil {
+		return nil, err
 	}
 
 	profile := strings.TrimSpace(input.Profile)
@@ -562,7 +693,7 @@ func (s *UsqueService) Scout(input UsqueScoutInput) ([]UsqueScoutCandidate, erro
 		args = append(args, "-s", sni)
 	}
 
-	_, _, runErr := runUsqueOneShot(context.Background(), binPath, args, "", nil, 90*time.Second)
+	_, _, runErr := runUsqueOneShot(context.Background(), binPath, args, "", usqueSecrets(cfg), 90*time.Second)
 	raw, readErr := os.ReadFile(reportPath)
 	if readErr != nil {
 		if runErr != nil {
@@ -645,8 +776,8 @@ func (s *UsqueService) ApplyScoutEndpoint(endpoint string, useHTTP2 bool) (*Usqu
 	})
 }
 
-func (s *UsqueService) buildSpec(cfg UsqueSettings) (sidecar.ProcessSpec, error) {
-	if err := validateUsqueSettings(&cfg); err != nil {
+func (s *UsqueService) buildSpec(cfg *UsqueSettings) (sidecar.ProcessSpec, error) {
+	if err := validateUsqueSettings(cfg); err != nil {
 		return sidecar.ProcessSpec{}, err
 	}
 	binPath, err := resolveUsqueBinary(usqueBinaryBase)
@@ -657,11 +788,10 @@ func (s *UsqueService) buildSpec(cfg UsqueSettings) (sidecar.ProcessSpec, error)
 	if err != nil {
 		return sidecar.ProcessSpec{}, err
 	}
-	if _, err := os.Stat(cfgPath); err != nil {
-		return sidecar.ProcessSpec{}, common.NewError("usque device config missing; register first")
+	diskBytes, err := s.syncUsqueDiskConfig(cfg, cfgPath, true)
+	if err != nil {
+		return sidecar.ProcessSpec{}, err
 	}
-	_ = os.Chmod(cfgPath, 0o600)
-	_ = applyUsqueEndpointOverrides(cfgPath, cfg.EndpointV4, cfg.EndpointV6)
 
 	args := []string{
 		"-c", cfgPath,
@@ -671,10 +801,8 @@ func (s *UsqueService) buildSpec(cfg UsqueSettings) (sidecar.ProcessSpec, error)
 		"-P", strconv.Itoa(cfg.ConnectPort),
 		"-s", cfg.SNI,
 	}
-	var secrets []string
 	if cfg.Username != "" && cfg.Password != "" {
 		args = append(args, "-u", cfg.Username, "-w", cfg.Password)
-		secrets = append(secrets, cfg.Password)
 	}
 	if cfg.UseIPv6 {
 		args = append(args, "-6")
@@ -694,15 +822,14 @@ func (s *UsqueService) buildSpec(cfg UsqueSettings) (sidecar.ProcessSpec, error)
 		}
 	}
 
-	diskBytes, _ := os.ReadFile(cfgPath)
-	fp := sidecar.FingerprintStrings(append([]string{binPath, string(diskBytes)}, args...)...)
+	fp := sidecar.FingerprintStrings(append([]string{binPath, cfg.DeviceConfigRaw, string(diskBytes)}, args...)...)
 	return sidecar.ProcessSpec{
 		Name:        usqueSidecarName,
 		BinaryBase:  usqueBinaryBase,
 		BinaryPath:  binPath,
 		Args:        args,
 		ConfigPath:  cfgPath,
-		Secrets:     secrets,
+		Secrets:     usqueSecrets(*cfg),
 		Fingerprint: fp,
 	}, nil
 }
@@ -716,7 +843,7 @@ func (s *UsqueService) Reconcile() error {
 	if !cfg.Enabled {
 		return sidecar.GetManager().Stop(usqueSidecarName)
 	}
-	spec, err := s.buildSpec(cfg)
+	spec, err := s.buildSpec(&cfg)
 	if err != nil {
 		return err
 	}
@@ -730,15 +857,11 @@ func (s *UsqueService) Start() (*UsqueStateView, error) {
 		return nil, err
 	}
 	cfg.Enabled = true
-	spec, err := s.buildSpec(cfg)
+	spec, err := s.buildSpec(&cfg)
 	if err != nil {
 		return nil, err
 	}
-	encoded, err := json.Marshal(cfg)
-	if err != nil {
-		return nil, err
-	}
-	if err := s.SetUsque(string(encoded)); err != nil {
+	if err := s.saveSettingsDB(cfg); err != nil {
 		return nil, err
 	}
 	if err := sidecar.GetManager().EnsureRunning(spec); err != nil {
@@ -754,11 +877,7 @@ func (s *UsqueService) Stop() (*UsqueStateView, error) {
 		return nil, err
 	}
 	cfg.Enabled = false
-	encoded, err := json.Marshal(cfg)
-	if err != nil {
-		return nil, err
-	}
-	if err := s.SetUsque(string(encoded)); err != nil {
+	if err := s.saveSettingsDB(cfg); err != nil {
 		return nil, err
 	}
 	if err := sidecar.GetManager().Stop(usqueSidecarName); err != nil {
@@ -773,7 +892,7 @@ func (s *UsqueService) Restart() error {
 	if err != nil {
 		return err
 	}
-	spec, err := s.buildSpec(cfg)
+	spec, err := s.buildSpec(&cfg)
 	if err != nil {
 		return err
 	}
