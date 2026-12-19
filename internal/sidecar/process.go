@@ -56,6 +56,7 @@ type ProcessStatus struct {
 
 // Process supervises a single long-running sidecar with exponential backoff restarts.
 type Process struct {
+	opMu        sync.Mutex
 	mu          sync.RWMutex
 	name        string
 	spec        ProcessSpec
@@ -104,6 +105,12 @@ func normalizeSpec(spec ProcessSpec) ProcessSpec {
 
 // Start launches the supervised child process and returns immediately once supervision starts.
 func (p *Process) Start(spec ProcessSpec) error {
+	p.opMu.Lock()
+	defer p.opMu.Unlock()
+	return p.startLocked(spec)
+}
+
+func (p *Process) startLocked(spec ProcessSpec) error {
 	spec = normalizeSpec(spec)
 	p.mu.Lock()
 	if p.loopDone != nil {
@@ -132,6 +139,9 @@ func (p *Process) Start(spec ProcessSpec) error {
 
 // EnsureRunning starts the process or restarts it when its specification changes.
 func (p *Process) EnsureRunning(spec ProcessSpec) error {
+	p.opMu.Lock()
+	defer p.opMu.Unlock()
+
 	spec = normalizeSpec(spec)
 	p.mu.RLock()
 	active := p.loopDone != nil
@@ -143,23 +153,32 @@ func (p *Process) EnsureRunning(spec ProcessSpec) error {
 		return nil
 	}
 	if active {
-		if err := p.Stop(); err != nil {
+		if err := p.stopLocked(); err != nil {
 			return err
 		}
 	}
-	return p.Start(spec)
+	return p.startLocked(spec)
 }
 
 // Restart stops any active process and starts it fresh with spec.
 func (p *Process) Restart(spec ProcessSpec) error {
-	if err := p.Stop(); err != nil {
+	p.opMu.Lock()
+	defer p.opMu.Unlock()
+
+	if err := p.stopLocked(); err != nil {
 		return err
 	}
-	return p.Start(spec)
+	return p.startLocked(spec)
 }
 
 // Stop terminates the supervision loop and waits for the child to exit cleanly.
 func (p *Process) Stop() error {
+	p.opMu.Lock()
+	defer p.opMu.Unlock()
+	return p.stopLocked()
+}
+
+func (p *Process) stopLocked() error {
 	p.mu.Lock()
 	cancel := p.cancelLoop
 	loopDone := p.loopDone
@@ -255,63 +274,65 @@ func (p *Process) supervise(ctx context.Context, spec ProcessSpec, loopDone chan
 }
 
 func (p *Process) runOnce(ctx context.Context, spec ProcessSpec) error {
-	args := slices.Clone(spec.Args)
-	cmd := exec.CommandContext(ctx, spec.BinaryPath, args...)
-	cmd.Cancel = func() error {
-		signalTerminate(cmd)
-		return nil
-	}
-	cmd.WaitDelay = spec.StopGrace
-	if spec.WorkDir != "" {
-		cmd.Dir = spec.WorkDir
-	}
-	if len(spec.Env) > 0 {
-		cmd.Env = append(os.Environ(), spec.Env...)
-	}
-	cmd.Stdout = p.logBuf
-	cmd.Stderr = p.logBuf
-	configureChildProc(cmd)
+	return runOnStableChildThread(func() error {
+		args := slices.Clone(spec.Args)
+		cmd := exec.CommandContext(ctx, spec.BinaryPath, args...)
+		cmd.Cancel = func() error {
+			signalTerminate(cmd)
+			return nil
+		}
+		cmd.WaitDelay = spec.StopGrace
+		if spec.WorkDir != "" {
+			cmd.Dir = spec.WorkDir
+		}
+		if len(spec.Env) > 0 {
+			cmd.Env = append(os.Environ(), spec.Env...)
+		}
+		cmd.Stdout = p.logBuf
+		cmd.Stderr = p.logBuf
+		configureChildProc(cmd)
 
-	if err := cmd.Start(); err != nil {
-		return err
-	}
+		if err := cmd.Start(); err != nil {
+			return err
+		}
 
-	p.mu.Lock()
-	p.activeCmd = cmd
-	p.running = true
-	p.pid = cmd.Process.Pid
-	p.startedAt = time.Now()
-	p.lastError = ""
-	p.mu.Unlock()
+		p.mu.Lock()
+		p.activeCmd = cmd
+		p.running = true
+		p.pid = cmd.Process.Pid
+		p.startedAt = time.Now()
+		p.lastError = ""
+		p.mu.Unlock()
 
-	waitDone := make(chan error, 1)
-	go func() {
-		waitDone <- cmd.Wait()
-	}()
+		waitDone := make(chan error, 1)
+		go func() {
+			waitDone <- cmd.Wait()
+		}()
 
-	var waitErr error
-	select {
-	case waitErr = <-waitDone:
-	case <-ctx.Done():
-		signalTerminate(cmd)
+		var waitErr error
 		select {
 		case waitErr = <-waitDone:
-		case <-time.After(spec.StopGrace):
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
+		case <-ctx.Done():
+			signalTerminate(cmd)
+			select {
+			case waitErr = <-waitDone:
+			case <-time.After(spec.StopGrace):
+				if cmd.Process != nil {
+					_ = cmd.Process.Kill()
+				}
+				waitErr = <-waitDone
 			}
-			waitErr = <-waitDone
 		}
-	}
 
-	p.logBuf.Flush()
-	p.mu.Lock()
-	p.running = false
-	p.pid = 0
-	p.startedAt = time.Time{}
-	p.activeCmd = nil
-	p.mu.Unlock()
-	return waitErr
+		p.logBuf.Flush()
+		p.mu.Lock()
+		p.running = false
+		p.pid = 0
+		p.startedAt = time.Time{}
+		p.activeCmd = nil
+		p.mu.Unlock()
+		return waitErr
+	})
 }
 
 func signalTerminate(cmd *exec.Cmd) {
