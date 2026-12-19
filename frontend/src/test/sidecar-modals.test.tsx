@@ -560,4 +560,65 @@ describe('sidecar modals', () => {
       expect(screen.getByText('usque disk write error')).toBeTruthy();
     });
   });
+
+  it('clears unsaved JWT input when UsqueModal closes and sets autoComplete=new-password', async () => {
+    const baseState = {
+      settings: {
+        enabled: false,
+        mode: 'socks',
+        bindHost: '127.0.0.1',
+        port: 10810,
+        username: '',
+        hasPassword: false,
+        sni: 'zt-masque.cloudflareclient.com',
+        connectPort: 443,
+        endpointV4: '',
+        endpointV6: '',
+        useIPv6: false,
+        useHTTP2: false,
+        alwaysReconnect: true,
+        noTunnelIPv4: false,
+        noTunnelIPv6: false,
+        outboundTag: 'usque-zt',
+      },
+      device: { registered: false },
+      process: {
+        name: 'usque',
+        running: false,
+        binaryPath: '/usr/local/x-ui/bin/usque-linux-amd64',
+        binaryFound: true,
+        pid: 0,
+        uptimeSec: 0,
+        restarts: 0,
+        lastError: '',
+      },
+      configPath: '/etc/x-ui/sidecars/usque/config.json',
+      outboundPresent: false,
+    };
+
+    vi.mocked(HttpUtil.post).mockImplementation((url: string) => {
+      if (url === '/panel/api/xray/usque/data') {
+        return Promise.resolve({ success: true, msg: '', obj: baseState } as never);
+      }
+      return Promise.resolve({ success: true, msg: '', obj: [] } as never);
+    });
+
+    const onClose = vi.fn();
+    renderWithProviders(<UsqueModal open onClose={onClose} />);
+
+    const header = await screen.findByText('Device Registration & Enrollment');
+    fireEvent.click(header);
+
+    const jwtField = (await screen.findByLabelText(
+      'Optional Zero Trust Team JWT (leave empty for free WARP registration)',
+    )) as HTMLInputElement;
+    expect(jwtField.getAttribute('autocomplete')).toBe('new-password');
+
+    fireEvent.change(jwtField, { target: { value: 'eyJhbGciOi.unsaved.jwt' } });
+    expect(jwtField.value).toBe('eyJhbGciOi.unsaved.jwt');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(jwtField.value).toBe('');
+  });
 });
