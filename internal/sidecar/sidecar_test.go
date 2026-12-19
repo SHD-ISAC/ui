@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -261,5 +262,60 @@ func TestManagerLifecycleAndLogRedaction(t *testing.T) {
 	}
 	if err := mgr.Stop("test-crash"); err != nil {
 		t.Fatalf("Stop crashSpec: %v", err)
+	}
+}
+
+func TestProcessConcurrentLifecycleSerialization(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	proc := NewProcess("test-concurrent")
+	defer func() { _ = proc.Stop() }()
+
+	baseSpec := ProcessSpec{
+		Name:       "test-concurrent",
+		BinaryBase: filepath.Base(exe),
+		BinaryPath: exe,
+		Args:       []string{"-test.run=TestHelperSidecarProcess"},
+		Env:        []string{"XUI_SIDECAR_HELPER=1"},
+		StopGrace:  2 * time.Second,
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 30)
+	for i := range 6 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			spec := baseSpec
+			spec.Fingerprint = fmt.Sprintf("fp-%d", id%2)
+			for step := range 5 {
+				var opErr error
+				switch (id + step) % 3 {
+				case 0:
+					opErr = proc.EnsureRunning(spec)
+				case 1:
+					opErr = proc.Restart(spec)
+				default:
+					opErr = proc.Stop()
+				}
+				if opErr != nil {
+					errCh <- opErr
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for opErr := range errCh {
+		t.Fatalf("concurrent lifecycle op failed: %v", opErr)
+	}
+	if err := proc.Stop(); err != nil {
+		t.Fatalf("final Stop failed: %v", err)
+	}
+	st := proc.Status(filepath.Base(exe))
+	if st.Running {
+		t.Fatalf("expected stopped status after final Stop, got %+v", st)
 	}
 }
