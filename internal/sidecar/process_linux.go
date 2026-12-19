@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -16,6 +17,12 @@ func configureChildProc(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Pdeathsig: syscall.SIGTERM,
 	}
+}
+
+func runOnStableChildThread(fn func() error) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	return fn()
 }
 
 func killOrphanSidecar(binaryPath, configPath string) {
@@ -48,13 +55,54 @@ func matchesOwnedSidecar(pid int, base, configPath string) bool {
 		return false
 	}
 	args := strings.Split(strings.TrimRight(string(data), "\x00"), "\x00")
+	return matchesOwnedSidecarArgs(args, base, configPath)
+}
+
+func isUsqueBinaryBase(base string) bool {
+	return base == "usque" || strings.HasPrefix(base, "usque-")
+}
+
+func matchesOwnedSidecarArgs(args []string, base, configPath string) bool {
 	if len(args) == 0 || filepath.Base(args[0]) != base {
 		return false
 	}
+	hasConfig := false
+	subcmd := ""
+	skipNext := false
 	for _, arg := range args[1:] {
+		if skipNext {
+			if arg == configPath {
+				hasConfig = true
+			}
+			skipNext = false
+			continue
+		}
 		if arg == configPath {
-			return true
+			hasConfig = true
+			continue
+		}
+		if strings.HasPrefix(arg, "--config=") {
+			if strings.TrimPrefix(arg, "--config=") == configPath {
+				hasConfig = true
+			}
+			continue
+		}
+		if arg == "-c" || arg == "--config" {
+			skipNext = true
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		if subcmd == "" {
+			subcmd = arg
 		}
 	}
-	return false
+	if !hasConfig {
+		return false
+	}
+	if isUsqueBinaryBase(base) {
+		return subcmd == "socks" || subcmd == "l4-socks"
+	}
+	return true
 }

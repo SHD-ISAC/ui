@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mhsanaei/3x-ui/v3/internal/sidecar"
@@ -149,6 +150,8 @@ type usqueDiskConfig struct {
 }
 
 var (
+	// usqueOpMu serializes config/lifecycle operations across controller and cron UsqueService instances.
+	usqueOpMu          sync.Mutex
 	resolveUsqueBinary = sidecar.ResolveBinaryPath
 	runUsqueOneShot    = sidecar.RunOneShot
 )
@@ -293,36 +296,36 @@ func usqueSecrets(cfg UsqueSettings) []string {
 	return secrets
 }
 
-// applyEndpointOverridesJSON updates endpoint keys on raw usque JSON without stripping unknown fields.
-func applyEndpointOverridesJSON(raw []byte, endpointV4, endpointV6 string) ([]byte, bool, error) {
+// applyEndpointOverridesJSON updates endpoint keys for the active transport without stripping unknown fields or losing large integer precision.
+func applyEndpointOverridesJSON(raw []byte, endpointV4, endpointV6 string, useHTTP2 bool) ([]byte, bool, error) {
 	if endpointV4 == "" && endpointV6 == "" {
 		return raw, false, nil
 	}
 	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&doc); err != nil {
 		return nil, false, common.NewError("usque device config is invalid JSON")
 	}
 	if doc == nil {
 		return raw, false, nil
 	}
+	v4Key := "endpoint_v4"
+	v6Key := "endpoint_v6"
+	if useHTTP2 {
+		v4Key = "endpoint_h2_v4"
+		v6Key = "endpoint_h2_v6"
+	}
 	changed := false
 	if endpointV4 != "" {
-		if cur, _ := doc["endpoint_v4"].(string); cur != endpointV4 {
-			doc["endpoint_v4"] = endpointV4
-			changed = true
-		}
-		if curH2, _ := doc["endpoint_h2_v4"].(string); curH2 != endpointV4 {
-			doc["endpoint_h2_v4"] = endpointV4
+		if cur, _ := doc[v4Key].(string); cur != endpointV4 {
+			doc[v4Key] = endpointV4
 			changed = true
 		}
 	}
 	if endpointV6 != "" {
-		if cur, _ := doc["endpoint_v6"].(string); cur != endpointV6 {
-			doc["endpoint_v6"] = endpointV6
-			changed = true
-		}
-		if curH2, _ := doc["endpoint_h2_v6"].(string); curH2 != endpointV6 {
-			doc["endpoint_h2_v6"] = endpointV6
+		if cur, _ := doc[v6Key].(string); cur != endpointV6 {
+			doc[v6Key] = endpointV6
 			changed = true
 		}
 	}
@@ -351,7 +354,7 @@ func (s *UsqueService) captureUsqueDiskToDB(cfg *UsqueSettings, cfgPath string) 
 	if len(bytes.TrimSpace(raw)) == 0 || !json.Valid(raw) {
 		return nil, common.NewError("usque device config on disk is invalid JSON")
 	}
-	updated, changed, err := applyEndpointOverridesJSON(raw, cfg.EndpointV4, cfg.EndpointV6)
+	updated, changed, err := applyEndpointOverridesJSON(raw, cfg.EndpointV4, cfg.EndpointV6, cfg.UseHTTP2)
 	if err != nil {
 		return nil, err
 	}
@@ -377,7 +380,7 @@ func (s *UsqueService) syncUsqueDiskConfig(cfg *UsqueSettings, cfgPath string, r
 		if !json.Valid(desired) {
 			return nil, common.NewError("stored usque device config is invalid JSON")
 		}
-		updated, changed, err := applyEndpointOverridesJSON(desired, cfg.EndpointV4, cfg.EndpointV6)
+		updated, changed, err := applyEndpointOverridesJSON(desired, cfg.EndpointV4, cfg.EndpointV6, cfg.UseHTTP2)
 		if err != nil {
 			return nil, err
 		}
@@ -423,6 +426,12 @@ func (s *UsqueService) syncUsqueDiskConfig(cfg *UsqueSettings, cfgPath string, r
 
 // GetState returns the redacted settings, device summary, and supervisor status.
 func (s *UsqueService) GetState() (*UsqueStateView, error) {
+	usqueOpMu.Lock()
+	defer usqueOpMu.Unlock()
+	return s.getStateLocked()
+}
+
+func (s *UsqueService) getStateLocked() (*UsqueStateView, error) {
 	cfg, err := s.loadSettings()
 	if err != nil {
 		return nil, err
@@ -480,6 +489,12 @@ func (s *UsqueService) GetState() (*UsqueStateView, error) {
 
 // Save validates settings, writes DB config, updates endpoint overrides on disk, and reconciles.
 func (s *UsqueService) Save(input UsqueSaveInput) (*UsqueStateView, error) {
+	usqueOpMu.Lock()
+	defer usqueOpMu.Unlock()
+	return s.saveLocked(input)
+}
+
+func (s *UsqueService) saveLocked(input UsqueSaveInput) (*UsqueStateView, error) {
 	cur, err := s.loadSettings()
 	if err != nil {
 		return nil, err
@@ -522,7 +537,7 @@ func (s *UsqueService) Save(input UsqueSaveInput) (*UsqueStateView, error) {
 	}
 
 	if strings.TrimSpace(next.DeviceConfigRaw) != "" {
-		updated, _, applyErr := applyEndpointOverridesJSON([]byte(next.DeviceConfigRaw), next.EndpointV4, next.EndpointV6)
+		updated, _, applyErr := applyEndpointOverridesJSON([]byte(next.DeviceConfigRaw), next.EndpointV4, next.EndpointV6, next.UseHTTP2)
 		if applyErr != nil {
 			return nil, applyErr
 		}
@@ -536,17 +551,20 @@ func (s *UsqueService) Save(input UsqueSaveInput) (*UsqueStateView, error) {
 	}
 
 	if next.Enabled {
-		if err := s.Reconcile(); err != nil {
+		if err := s.reconcileLocked(); err != nil {
 			return nil, err
 		}
 	} else {
 		_ = sidecar.GetManager().Stop(usqueSidecarName)
 	}
-	return s.GetState()
+	return s.getStateLocked()
 }
 
 // Register exchanges an optional one-time Zero Trust JWT via `usque register` without storing JWT.
 func (s *UsqueService) Register(jwt, deviceName string, acceptTOS bool) (*UsqueStateView, error) {
+	usqueOpMu.Lock()
+	defer usqueOpMu.Unlock()
+
 	binPath, err := resolveUsqueBinary(usqueBinaryBase)
 	if err != nil {
 		return nil, err
@@ -587,11 +605,14 @@ func (s *UsqueService) Register(jwt, deviceName string, acceptTOS bool) (*UsqueS
 	if _, err := s.captureUsqueDiskToDB(&cfg, cfgPath); err != nil {
 		return nil, err
 	}
-	return s.GetState()
+	return s.getStateLocked()
 }
 
 // Enroll re-enrolls or renames the existing registered device via `usque enroll`.
 func (s *UsqueService) Enroll(deviceName string, regenKey bool) (*UsqueStateView, error) {
+	usqueOpMu.Lock()
+	defer usqueOpMu.Unlock()
+
 	binPath, err := resolveUsqueBinary(usqueBinaryBase)
 	if err != nil {
 		return nil, err
@@ -624,9 +645,9 @@ func (s *UsqueService) Enroll(deviceName string, regenKey bool) (*UsqueStateView
 		return nil, err
 	}
 	if cfg.Enabled {
-		_ = s.Restart()
+		_ = s.restartLocked()
 	}
-	return s.GetState()
+	return s.getStateLocked()
 }
 
 // Scout probes MASQUE endpoints using `usque scout` and parses its temporary JSON report.
@@ -639,13 +660,18 @@ func (s *UsqueService) Scout(input UsqueScoutInput) ([]UsqueScoutCandidate, erro
 	if err != nil {
 		return nil, err
 	}
+	usqueOpMu.Lock()
 	cfg, err := s.loadSettings()
 	if err != nil {
+		usqueOpMu.Unlock()
 		return nil, err
 	}
 	if _, err := s.syncUsqueDiskConfig(&cfg, cfgPath, true); err != nil {
+		usqueOpMu.Unlock()
 		return nil, err
 	}
+	secrets := usqueSecrets(cfg)
+	usqueOpMu.Unlock()
 
 	profile := strings.TrimSpace(input.Profile)
 	if profile == "" {
@@ -693,7 +719,7 @@ func (s *UsqueService) Scout(input UsqueScoutInput) ([]UsqueScoutCandidate, erro
 		args = append(args, "-s", sni)
 	}
 
-	_, _, runErr := runUsqueOneShot(context.Background(), binPath, args, "", usqueSecrets(cfg), 90*time.Second)
+	_, _, runErr := runUsqueOneShot(context.Background(), binPath, args, "", secrets, 90*time.Second)
 	raw, readErr := os.ReadFile(reportPath)
 	if readErr != nil {
 		if runErr != nil {
@@ -740,6 +766,9 @@ func (s *UsqueService) Scout(input UsqueScoutInput) ([]UsqueScoutCandidate, erro
 
 // ApplyScoutEndpoint pins a verified scout endpoint host/port/transport into config and settings.
 func (s *UsqueService) ApplyScoutEndpoint(endpoint string, useHTTP2 bool) (*UsqueStateView, error) {
+	usqueOpMu.Lock()
+	defer usqueOpMu.Unlock()
+
 	cfg, err := s.loadSettings()
 	if err != nil {
 		return nil, err
@@ -757,7 +786,7 @@ func (s *UsqueService) ApplyScoutEndpoint(endpoint string, useHTTP2 bool) (*Usqu
 	if cfg.Mode == "socks" {
 		cfg.UseHTTP2 = useHTTP2
 	}
-	return s.Save(UsqueSaveInput{
+	return s.saveLocked(UsqueSaveInput{
 		Enabled:         cfg.Enabled,
 		Mode:            cfg.Mode,
 		BindHost:        cfg.BindHost,
@@ -836,6 +865,12 @@ func (s *UsqueService) buildSpec(cfg *UsqueSettings) (sidecar.ProcessSpec, error
 
 // Reconcile starts or updates usque when enabled, or stops it when disabled.
 func (s *UsqueService) Reconcile() error {
+	usqueOpMu.Lock()
+	defer usqueOpMu.Unlock()
+	return s.reconcileLocked()
+}
+
+func (s *UsqueService) reconcileLocked() error {
 	cfg, err := s.loadSettings()
 	if err != nil {
 		return err
@@ -852,6 +887,9 @@ func (s *UsqueService) Reconcile() error {
 
 // Start persists enabled=true and starts the supervised usque sidecar.
 func (s *UsqueService) Start() (*UsqueStateView, error) {
+	usqueOpMu.Lock()
+	defer usqueOpMu.Unlock()
+
 	cfg, err := s.loadSettings()
 	if err != nil {
 		return nil, err
@@ -867,11 +905,14 @@ func (s *UsqueService) Start() (*UsqueStateView, error) {
 	if err := sidecar.GetManager().EnsureRunning(spec); err != nil {
 		return nil, err
 	}
-	return s.GetState()
+	return s.getStateLocked()
 }
 
 // Stop persists enabled=false and stops the supervised usque sidecar.
 func (s *UsqueService) Stop() (*UsqueStateView, error) {
+	usqueOpMu.Lock()
+	defer usqueOpMu.Unlock()
+
 	cfg, err := s.loadSettings()
 	if err != nil {
 		return nil, err
@@ -883,11 +924,17 @@ func (s *UsqueService) Stop() (*UsqueStateView, error) {
 	if err := sidecar.GetManager().Stop(usqueSidecarName); err != nil {
 		return nil, err
 	}
-	return s.GetState()
+	return s.getStateLocked()
 }
 
 // Restart restarts the supervised usque sidecar with current config.
 func (s *UsqueService) Restart() error {
+	usqueOpMu.Lock()
+	defer usqueOpMu.Unlock()
+	return s.restartLocked()
+}
+
+func (s *UsqueService) restartLocked() error {
 	cfg, err := s.loadSettings()
 	if err != nil {
 		return err

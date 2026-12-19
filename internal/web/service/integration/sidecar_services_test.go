@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -430,5 +431,82 @@ func TestUsqueDBBackupSyncAndRollback(t *testing.T) {
 	rawDBLegacy, _ := settingSvc.GetUsque()
 	if !strings.Contains(rawDBLegacy, "dev-legacy") || !strings.Contains(rawDBLegacy, "future_legacy") {
 		t.Fatalf("expected legacy disk config lazily backfilled into SQLite, got %s", rawDBLegacy)
+	}
+}
+
+func TestUsqueEndpointOverrideTransportIsolationAndLargeInt(t *testing.T) {
+	raw := []byte(`{
+  "private_key": "PK",
+  "endpoint_v4": "162.159.198.1",
+  "endpoint_v6": "2606:4700:103::1",
+  "endpoint_h2_v4": "162.159.198.10",
+  "endpoint_h2_v6": "2606:4700:103::10",
+  "big_int": 9007199254740993
+}`)
+
+	// QUIC override must update only endpoint_v4/endpoint_v6 and preserve endpoint_h2_* + large integer precision.
+	quicUpdated, changed, err := applyEndpointOverridesJSON(raw, "162.159.198.2", "2606:4700:103::2", false)
+	if err != nil || !changed {
+		t.Fatalf("QUIC override failed: changed=%v err=%v", changed, err)
+	}
+	quicStr := string(quicUpdated)
+	if !strings.Contains(quicStr, `"endpoint_v4": "162.159.198.2"`) ||
+		!strings.Contains(quicStr, `"endpoint_v6": "2606:4700:103::2"`) ||
+		!strings.Contains(quicStr, `"endpoint_h2_v4": "162.159.198.10"`) ||
+		!strings.Contains(quicStr, `"endpoint_h2_v6": "2606:4700:103::10"`) ||
+		!strings.Contains(quicStr, `"big_int": 9007199254740993`) {
+		t.Fatalf("QUIC override clobbered H2 endpoints or lost big_int precision: %s", quicStr)
+	}
+
+	// HTTP/2 override must update only endpoint_h2_v4/endpoint_h2_v6 and preserve QUIC endpoints + large integer precision.
+	h2Updated, changed, err := applyEndpointOverridesJSON(quicUpdated, "162.159.198.20", "2606:4700:103::20", true)
+	if err != nil || !changed {
+		t.Fatalf("HTTP/2 override failed: changed=%v err=%v", changed, err)
+	}
+	h2Str := string(h2Updated)
+	if !strings.Contains(h2Str, `"endpoint_v4": "162.159.198.2"`) ||
+		!strings.Contains(h2Str, `"endpoint_v6": "2606:4700:103::2"`) ||
+		!strings.Contains(h2Str, `"endpoint_h2_v4": "162.159.198.20"`) ||
+		!strings.Contains(h2Str, `"endpoint_h2_v6": "2606:4700:103::20"`) ||
+		!strings.Contains(h2Str, `"big_int": 9007199254740993`) {
+		t.Fatalf("HTTP/2 override clobbered QUIC endpoints or lost big_int precision: %s", h2Str)
+	}
+
+	// Ensure concurrent GetState/Reconcile across separate UsqueService instances never race or deadlock.
+	dbDir := t.TempDir()
+	binDir := t.TempDir()
+	t.Setenv("XUI_DB_FOLDER", dbDir)
+	t.Setenv("XUI_BIN_FOLDER", binDir)
+	t.Setenv("XRAY_LOCATION_ASSET", binDir)
+	dbtest.InitDB(t, filepath.Join(dbDir, "x-ui.db"))
+
+	var s1, s2 UsqueService
+	cfg := defaultUsqueSettings()
+	cfg.DeviceConfigRaw = string(raw)
+	if err := s1.saveSettingsDB(cfg); err != nil {
+		t.Fatalf("saveSettingsDB: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 20)
+	for range 5 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if _, gErr := s1.GetState(); gErr != nil {
+				errCh <- gErr
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if rErr := s2.Reconcile(); rErr != nil {
+				errCh <- rErr
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for cErr := range errCh {
+		t.Fatalf("concurrent UsqueService op failed: %v", cErr)
 	}
 }

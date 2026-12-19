@@ -175,9 +175,9 @@ if [[ "$want_he" -eq 1 ]]; then
   verify_and_extract_single "$base_url" "$he_asset" "$he_bin_name" "$temp/$he_bin_name.new"
 fi
 
-default_usque_tag="sidecar-v4.2.1-1"
-default_usque_sha256_amd64="0f3c9849d1cbef35a62fffb983951b132520bbb6d76664f62570f7634c015532"
-default_usque_sha256_arm64="1c5bb1c350275e2deaa52bc33274bc0f83f9700d94984b5621de981a4aa4e20b"
+default_usque_tag="sidecar-v5.0.0-1"
+default_usque_sha256_amd64="27b74a69af057cb1244b51ae95f7d917eed97984bf91e4725dce7ffe7d308212"
+default_usque_sha256_arm64="0402ba9097f05b594ae6fe77719aa41bad0461739bebb557ad8849cf0ea53e09"
 usque_asset="usque-linux-${arch}.tar.gz"
 usque_bin_name="usque-linux-${arch}"
 if [[ "$want_usque" -eq 1 ]]; then
