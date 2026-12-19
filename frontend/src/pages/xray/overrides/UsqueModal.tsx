@@ -255,6 +255,7 @@ export default function UsqueModal({ open, onClose, onSynced }: UsqueModalProps)
   }, [open, applyState, messageApi, t]);
 
   function handleClose() {
+    setJwtInput('');
     setProbe(null);
     setActionError('');
     onClose();
@@ -586,6 +587,7 @@ export default function UsqueModal({ open, onClose, onSynced }: UsqueModalProps)
                   <Space orientation="vertical" size="small" style={{ width: '100%' }}>
                     <Alert type="info" showIcon title={t('pages.xray.usque.jwtHint')} />
                     <Input.Password
+                      autoComplete="new-password"
                       aria-label={t('pages.xray.usque.jwtPlaceholder')}
                       value={jwtInput}
                       onChange={(e) => setJwtInput(e.target.value)}
