@@ -5,7 +5,15 @@ import InboundFormModal from '@/pages/inbounds/form/InboundFormModal';
 import { DBInbound } from '@/models/dbinbound';
 import { ThemeProvider } from '@/hooks/useTheme';
 import { AntdRootConfig } from '@/i18n/AntdRootConfig';
-import { HttpUtil } from '@/utils';
+import { HttpUtil, Wireguard } from '@/utils';
+import {
+  AWG_CLIENT_VERSIONS,
+  type AwgClientVersion,
+  awgClientVersion,
+  generateAwgObfuscation,
+} from '@/lib/xray/amneziawg-obfuscation';
+import { genAmneziaWGConfig } from '@/lib/xray/inbound-link';
+import type { AmneziawgInboundSettings } from '@/schemas/protocols/inbound/amneziawg';
 
 import {
   renderWithProviders,
@@ -494,6 +502,62 @@ describe('InboundFormModal', () => {
     expect(JSON.parse(payload.streamSettings).finalmask.udp).toEqual([filter]);
   });
 
+  // xray-core 26.12.22 (#6769, #7416, #7456, #7593) extended xmc; an unregistered key is lost on save.
+  it('saves every xmc key across an edit', async () => {
+    const post = vi.mocked(HttpUtil.post);
+    post.mockClear();
+    const settings = {
+      hostname: 'mc.test',
+      yggdrasil: {
+        api: 'https://skin.test/api/yggdrasil',
+        username: 'u',
+        password: 'p',
+        player: 'Notch',
+        allow: [{ uuid: '069a79f4-44e9-4726-a5be-fca90e38aaf5', name: 'Notch' }],
+      },
+      paddings: [
+        { direction: 'c2s', length: '44' },
+        { direction: 's2c', length: '64-128', delay: '50-150' },
+      ],
+      dataChannel: 'acme:a',
+      paddingChannel: 'acme:b',
+      protocolVersion: 775,
+    };
+    const vless = new DBInbound({
+      id: 46,
+      port: 443,
+      listen: '',
+      protocol: 'vless',
+      remark: 'mc',
+      enable: true,
+      settings: { clients: [], decryption: 'none', fallbacks: [] },
+      streamSettings: {
+        network: 'tcp',
+        security: 'none',
+        tcpSettings: { header: { type: 'none' } },
+        finalmask: { tcp: [{ type: 'xmc', settings }] },
+      },
+      sniffing: { enabled: false },
+      nodeId: null,
+      shareAddrStrategy: 'listen',
+      shareAddr: '',
+    });
+    await renderCloneLikeEdit(vless);
+    fireEvent.change(await screen.findByLabelText('Hostname'), { target: { value: 'mc2.test' } });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+
+    fireEvent.click(primaryButton());
+
+    const isUpdate = ([url]: unknown[]) => url === '/panel/api/inbounds/update/46';
+    await waitFor(() => expect(post.mock.calls.some(isUpdate)).toBe(true));
+    const payload = post.mock.calls.find(isUpdate)![1] as { streamSettings: string };
+    expect(JSON.parse(payload.streamSettings).finalmask.tcp).toEqual([
+      { type: 'xmc', settings: { ...settings, hostname: 'mc2.test' } },
+    ]);
+  });
+
   // xray-core 26.9: the Wintun adapter type (desc) and the TUN auto-system leak guards.
   it('saves the TUN adapter type and auto-system options set in the form', async () => {
     const post = vi.mocked(HttpUtil.post);
@@ -523,6 +587,8 @@ describe('InboundFormModal', () => {
     await renderCloneLikeEdit(tun);
 
     fireEvent.change(document.getElementById('tun-desc')!, { target: { value: 'MyTun' } });
+    const guid = '01020304-0506-0708-090a-0b0c0d0e0f10';
+    fireEvent.change(document.getElementById('tun-guid')!, { target: { value: guid } });
     fireEvent.click(document.getElementById('tun-auto-dns-gateway')!);
     chooseSelectOption('tun-wfp-block-leak', 'dns');
     fireEvent.click(primaryButton());
@@ -532,6 +598,7 @@ describe('InboundFormModal', () => {
     const payload = post.mock.calls.find(isUpdate)![1] as { settings: string };
     expect(JSON.parse(payload.settings)).toMatchObject({
       desc: 'MyTun',
+      guid,
       autoSystemDnsToGateway: true,
       autoSystemWfpBlockLeak: ['dns'],
     });
@@ -792,4 +859,189 @@ describe('VLESS fallback safety', () => {
     expect(onSaved).not.toHaveBeenCalled();
     expect(screen.getByDisplayValue('8080')).toBeTruthy();
   });
+});
+
+function shadowsocksRealityInbound(network: string) {
+  return new DBInbound({
+    id: 43,
+    port: 8388,
+    listen: '',
+    protocol: 'shadowsocks',
+    remark: 'ss reality',
+    enable: true,
+    settings: { method: 'aes-256-gcm', password: 'pass', network, clients: [] },
+    streamSettings: {
+      network: 'tcp',
+      security: 'reality',
+      realitySettings: {
+        show: false,
+        target: 'example.com:443',
+        dest: 'example.com:443',
+        xver: 0,
+        serverNames: ['example.com'],
+        privateKey: 'private',
+        shortIds: ['abcd1234'],
+        settings: { publicKey: 'public', fingerprint: 'chrome', spiderX: '/' },
+      },
+    },
+    sniffing: { enabled: false },
+    nodeId: null,
+    shareAddrStrategy: 'listen',
+    shareAddr: '',
+  });
+}
+
+describe('Shadowsocks REALITY form', () => {
+  function renderReality(network: string) {
+    const inbound = shadowsocksRealityInbound(network);
+    renderWithProviders(
+      <InboundFormModal
+        open
+        mode="edit"
+        dbInbound={inbound}
+        dbInbounds={[inbound]}
+        availableNodes={[]}
+        onClose={() => {}}
+        onSaved={() => {}}
+      />,
+    );
+  }
+
+  it('explains that distribution is JSON-only for a TCP listener', async () => {
+    await act(async () => {});
+    renderReality('tcp');
+    fireEvent.click(screen.getByRole('tab', { name: 'Security' }));
+    expect(screen.getByText(/distributed through the Xray JSON subscription only/)).toBeTruthy();
+  });
+
+  it('rejects an unsafe non-TCP listener before saving', async () => {
+    messageError.mockClear();
+    const post = vi.mocked(HttpUtil.post);
+    post.mockClear();
+    await act(async () => {});
+    renderReality('tcp,udp');
+    fireEvent.click(screen.getByRole('tab', { name: 'Security' }));
+    expect(screen.getByText(/requires the Shadowsocks network to be TCP only/)).toBeTruthy();
+    fireEvent.click(primaryButton());
+    await waitFor(() =>
+      expect(messageError).toHaveBeenCalledWith(
+        expect.stringContaining('Shadowsocks REALITY requires'),
+      ),
+    );
+    expect(post).not.toHaveBeenCalled();
+  });
+});
+
+describe('AmneziaWG version preset on a saved inbound', () => {
+  const keys = Wireguard.generateKeypair();
+  const tunnel = {
+    privateKey: keys.privateKey,
+    publicKey: keys.publicKey,
+    subnetIp: '10.66.0.0',
+    subnetCidr: 22,
+    mtu: 1380,
+    primaryDns: '9.9.9.9',
+    secondaryDns: '149.112.112.112',
+    clientAllowedIPs: '10.66.0.0/22',
+    externalInterface: 'eth1',
+    ipv6Enabled: false,
+    ipv6Subnet: '',
+    ipv6ExternalInterface: '',
+    kernelMode: false,
+  };
+
+  function awgInbound(server: Record<string, unknown>) {
+    return new DBInbound({
+      id: 45,
+      port: 51820,
+      listen: '',
+      protocol: 'amneziawg',
+      remark: 'awg',
+      enable: true,
+      settings: { server, clients: [{ email: 'peer-1', allowedIPs: ['10.66.0.2/32'] }] },
+      streamSettings: {},
+      sniffing: { enabled: false },
+      nodeId: null,
+      shareAddrStrategy: 'listen',
+      shareAddr: '',
+    });
+  }
+
+  async function saveServer(): Promise<Record<string, unknown>> {
+    const post = vi.mocked(HttpUtil.post);
+    post.mockClear();
+    fireEvent.click(primaryButton());
+    const isUpdate = ([url]: unknown[]) => url === '/panel/api/inbounds/update/45';
+    await waitFor(() => expect(post.mock.calls.some(isUpdate)).toBe(true));
+    const payload = post.mock.calls.find(isUpdate)![1] as { settings: string };
+    return (JSON.parse(payload.settings) as { server: Record<string, unknown> }).server;
+  }
+
+  async function openEditor(server: Record<string, unknown>) {
+    await renderCloneLikeEdit(awgInbound(server));
+    fireEvent.click(screen.getByRole('tab', { name: 'Protocol' }));
+  }
+
+  const versionRadio = (version: AwgClientVersion) =>
+    screen.getByRole('radio', { name: version }) as HTMLInputElement;
+
+  const previous: Record<AwgClientVersion, AwgClientVersion> = {
+    '1.0': '3.1',
+    '2.0': '3.1',
+    '3.1': '1.0',
+  };
+
+  const KEYS_NEWER_THAN_2_0 = [
+    'HeaderProtectionKey',
+    'ContentPaddingAddition',
+    'RekeyAfterTime',
+    'RekeyTimeout',
+    'RejectAfterTime',
+    'KeepaliveTimeout',
+    'MaxHandshakeAttempts',
+    'RandomTrailers',
+    'DisableCookies',
+  ];
+  const CONF_KEYS_NEWER_THAN: Record<AwgClientVersion, string[]> = {
+    '1.0': ['S3', 'S4', 'I1', 'I2', 'I3', 'I4', 'I5', ...KEYS_NEWER_THAN_2_0],
+    '2.0': KEYS_NEWER_THAN_2_0,
+    '3.1': [],
+  };
+
+  it.each(AWG_CLIENT_VERSIONS)(
+    'saves a switch to %s and reopens on it with the rest of the tunnel unchanged',
+    async (version) => {
+      await openEditor({ ...tunnel, ...generateAwgObfuscation(previous[version]) });
+
+      fireEvent.click(versionRadio(version));
+      const title = await screen.findByText('Generate new obfuscation parameters?', {
+        selector: '.ant-modal-confirm-title',
+      });
+      await act(async () => {
+        const dialog = title.closest('.ant-modal-confirm') as HTMLElement;
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Regenerate' }));
+      });
+      const saved = await saveServer();
+
+      expect(saved).toMatchObject(tunnel);
+      expect(awgClientVersion(saved)).toBe(version);
+      const conf = genAmneziaWGConfig({
+        settings: {
+          server: saved,
+          clients: [{ email: 'peer-1', privateKey: 'k', allowedIPs: ['10.66.0.2/32'] }],
+        } as unknown as AmneziawgInboundSettings,
+        address: 'awg.example.test',
+        port: 51820,
+        peerIndex: 0,
+      });
+      const confKeys = conf.split('\n').map((line) => line.split(' = ')[0]);
+      for (const key of CONF_KEYS_NEWER_THAN[version]) expect(confKeys).not.toContain(key);
+
+      // Opening the saved inbound and saving it untouched must not regenerate anything.
+      cleanup();
+      await openEditor(saved);
+      expect(versionRadio(version).checked).toBe(true);
+      expect(await saveServer()).toEqual(saved);
+    },
+  );
 });

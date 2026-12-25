@@ -208,13 +208,7 @@ if curl -fsSL --retry 2 --connect-timeout 15 --max-time 60 -o "$temp/$scripts_as
   tar -xzf "$temp/$scripts_asset" -C "$temp/scripts" x-ui.sh scripts/update-no-sponsor.sh
   have_scripts_bundle=1
 else
-  log "Fetching immutable commit scripts directly from SHD-ISAC/ui@$tag"
-  mkdir -p "$temp/scripts/scripts"
-  curl -fsSL --retry 3 --connect-timeout 15 --max-time 60 \
-    -o "$temp/scripts/x-ui.sh" "https://raw.githubusercontent.com/SHD-ISAC/ui/${tag}/x-ui.sh"
-  curl -fsSL --retry 3 --connect-timeout 15 --max-time 60 \
-    -o "$temp/scripts/scripts/update-no-sponsor.sh" "https://raw.githubusercontent.com/SHD-ISAC/ui/${tag}/scripts/update-no-sponsor.sh"
-  have_scripts_bundle=1
+  die "Failed to download ${scripts_asset} or ${scripts_asset}.sha256 from ${tag}; refusing unverified script fallback"
 fi
 
 backup_dir=/root/x-ui-no-sponsor-backups

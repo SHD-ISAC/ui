@@ -105,6 +105,9 @@ func useFreeXrayAPIPort(t *testing.T) {
 
 func startFakeCore(t *testing.T) *xray.Process {
 	t.Helper()
+	if prev := currentXrayProcess(); prev != nil && prev.IsRunning() {
+		_ = prev.Stop()
+	}
 	cfg, err := (&XrayService{}).GetXrayConfig()
 	if err != nil {
 		t.Fatalf("GetXrayConfig: %v", err)
@@ -113,6 +116,7 @@ func startFakeCore(t *testing.T) *xray.Process {
 	if err := p.Start(); err != nil {
 		t.Fatalf("start fake core: %v", err)
 	}
+	waitForTestProcessAPIPort(t, p, p.GetAPIPort())
 	restore := SetXrayProcessForTest(p)
 	t.Cleanup(func() {
 		if current := XrayProcess(); current != nil {
@@ -121,7 +125,7 @@ func startFakeCore(t *testing.T) *xray.Process {
 		_ = p.Stop()
 		restore()
 		// restore() keeps the hold-back reason that a refused restart sets.
-		xrayState.holdBack("")
+		xrayState.setMismatchCause("")
 	})
 	return p
 }
@@ -185,6 +189,7 @@ func TestUpdateXray(t *testing.T) {
 			if err := os.WriteFile(binary, []byte(installed), 0o755); err != nil {
 				t.Fatal(err)
 			}
+			useFreeXrayAPIPort(t)
 			running := startFakeCore(t)
 			if tc.conflict {
 				for _, tag := range []string{"first", "second"} {
@@ -253,7 +258,7 @@ func TestRestartXrayReportsEarlyExitAfterPreflight(t *testing.T) {
 	}
 	_, first := setupDepletionCoreFixture(t, "preflight-early-exit")
 	candidate := filepath.Join(filepath.Dir(xray.GetBinaryPath()), "candidate")
-	exitsOnStart := strings.Replace(fakeXrayCore("99.0.0", true), "exec sleep 60", "exit 23", 1)
+	exitsOnStart := testxray.CoreScriptWithPreStart("99.0.0", true, "exit 23")
 	if err := os.WriteFile(candidate, []byte(exitsOnStart), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -395,27 +400,7 @@ func TestXrayRecoveryWaitsForTrafficCommitPostgres(t *testing.T) {
 		observed := make(chan error, 1)
 		go func() {
 			defer close(release)
-			ctx, cancel := context.WithTimeout(t.Context(), xrayRecoveryLockWait)
-			defer cancel()
-			ticker := time.NewTicker(5 * time.Millisecond)
-			defer ticker.Stop()
-			const query = `SELECT EXISTS (
-				SELECT 1 FROM pg_locks
-				WHERE relation = 'inbounds'::regclass AND mode = 'ShareLock' AND NOT granted
-			)`
-			for {
-				var waiting bool
-				if err := db.WithContext(ctx).Raw(query).Row().Scan(&waiting); err != nil || waiting {
-					observed <- err
-					return
-				}
-				select {
-				case <-ctx.Done():
-					observed <- ctx.Err()
-					return
-				case <-ticker.C:
-				}
-			}
+			observed <- waitForXrayRecoveryShareLock(t.Context(), db, "inbounds")
 		}()
 		t.Cleanup(func() {
 			if err := <-observed; err != nil {
@@ -426,6 +411,68 @@ func TestXrayRecoveryWaitsForTrafficCommitPostgres(t *testing.T) {
 			}
 		})
 	}, false)
+}
+
+func waitForXrayRecoveryShareLock(parent context.Context, db *gorm.DB, table string) error {
+	ctx, cancel := context.WithTimeout(parent, xrayRecoveryLockWait)
+	defer cancel()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	const query = `SELECT EXISTS (
+		SELECT 1 FROM pg_locks
+		WHERE relation = to_regclass(?) AND mode = 'ShareLock' AND NOT granted
+	)`
+	for {
+		var waiting bool
+		if err := db.WithContext(ctx).Raw(query, table).Row().Scan(&waiting); err != nil || waiting {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func TestXrayRecoveryWaitsForMasterRoutingCommitPostgres(t *testing.T) {
+	if runtime.GOOS == "windows" || !database.IsPostgres() {
+		t.Skip("requires PostgreSQL and a POSIX core fixture")
+	}
+	const rules = `[{"type":"field","domain":["full:recovery-policy.example"],"outboundTag":"blocked"}]`
+	sum := sha256.Sum256([]byte(rules))
+	testRestartXrayRecovery(t, func(_ int, _ string) {
+		db := database.GetDB()
+		writer := db.Begin()
+		if writer.Error != nil {
+			t.Fatal(writer.Error)
+		}
+		if err := writer.Create(&model.MasterRouting{
+			MasterGuid: "recovery-master", Rules: rules, Hash: hex.EncodeToString(sum[:]),
+		}).Error; err != nil {
+			_ = writer.Rollback().Error
+			t.Fatal(err)
+		}
+
+		// Commit the new policy only after the recovery transaction has tried to lock its table.
+		observed, committed := make(chan error, 1), make(chan error, 1)
+		go func() {
+			observed <- waitForXrayRecoveryShareLock(t.Context(), db, "master_routings")
+			committed <- writer.Commit().Error
+		}()
+		t.Cleanup(func() {
+			if err := <-observed; err != nil {
+				t.Errorf("recovery did not wait for the master routing writer: %v", err)
+			}
+			if err := <-committed; err != nil {
+				t.Errorf("commit master routing policy: %v", err)
+			}
+		})
+	}, true)
+	desired, err := (&XrayService{}).GetXrayConfig()
+	if err != nil || !bytes.Contains(desired.RouterConfig, []byte("full:recovery-policy.example")) {
+		t.Fatalf("committed master routing policy did not reach the desired config: %v", err)
+	}
 }
 
 func TestXrayRecoveryWithSingleDBConnection(t *testing.T) {
@@ -465,7 +512,7 @@ func prepareXrayRecoveryTest(t *testing.T) (*model.Inbound, *xray.Process) {
 		t.Fatal(err)
 	}
 	candidate := filepath.Join(filepath.Dir(xray.GetBinaryPath()), "candidate")
-	rejectAddition := strings.Replace(fakeXrayCore("99.0.0", true), "exec sleep 60", `if grep -q 'recovery-added-inbound' "$2"; then exit 23; fi; exec sleep 60`, 1)
+	rejectAddition := testxray.CoreScriptWithPreStart("99.0.0", true, `if grep -q 'recovery-added-inbound' "$2"; then exit 23; fi`)
 	if err := os.WriteFile(candidate, []byte(rejectAddition), 0o700); err != nil {
 		t.Fatal(err)
 	}
