@@ -12,6 +12,8 @@ import (
 	"time"
 
 	statsService "github.com/xtls/xray-core/app/stats/command"
+
+	"github.com/mhsanaei/3x-ui/v3/internal/testport"
 )
 
 // TestXrayAPI_E2E exercises the gRPC hot-apply surface (outbounds, inbounds,
@@ -93,7 +95,7 @@ func TestXrayAPI_E2E(t *testing.T) {
 	waitForXrayAPIReady(t, &api, apiPort)
 
 	// --- outbounds ---
-	socksOutbound := []byte(`{"protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":10808}]},"tag":"test-out"}`)
+	socksOutbound := []byte(`{"protocol":"socks","settings":{"address":"127.0.0.1","port":10808},"tag":"test-out"}`)
 	if err := api.AddOutbound(socksOutbound); err != nil {
 		t.Fatalf("AddOutbound: %v", err)
 	}
@@ -237,12 +239,7 @@ func TestXrayAPI_E2E(t *testing.T) {
 
 func freePort(t *testing.T) int {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port
+	return testport.TCP(t)
 }
 
 func waitForPort(t *testing.T, port int) {

@@ -9,8 +9,10 @@ import (
 	"strconv"
 
 	"github.com/gin-gonic/gin"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/mhsanaei/3x-ui/v3/internal/util/wirecodec"
+	"github.com/mhsanaei/3x-ui/v3/internal/util/wirecodec/nodepb"
 )
 
 // maxDecodedConfigBytes caps a decompressed request body (defense in depth on
@@ -23,9 +25,19 @@ const maxDecodedConfigBytes = wirecodec.MaxDecodedConfigBytes
 // request carrying neither envelope header passes through untouched, so old
 // panels and plain calls keep working (mixed-version safe).
 func ConfigEnvelopeMiddleware() gin.HandlerFunc {
+	return ConfigEnvelopeMiddlewareWithLimit(maxDecodedConfigBytes)
+}
+
+// ConfigEnvelopeMiddlewareWithLimit enforces a custom decoded body ceiling
+// for node endpoints that accept payloads larger than MaxDecodedConfigBytes.
+func ConfigEnvelopeMiddlewareWithLimit(maxBytes int) gin.HandlerFunc {
+	if maxBytes <= 0 {
+		maxBytes = maxDecodedConfigBytes
+	}
+	limitHeader := strconv.Itoa(maxBytes)
 	return func(c *gin.Context) {
 		c.Header(wirecodec.CapsHeader, wirecodec.NodeCaps)
-		c.Header(wirecodec.ConfigLimitHeader, strconv.Itoa(maxDecodedConfigBytes))
+		c.Header(wirecodec.ConfigLimitHeader, limitHeader)
 
 		enc := c.GetHeader("Content-Encoding")
 		sum := c.GetHeader(wirecodec.HashHeader)
@@ -38,7 +50,7 @@ func ConfigEnvelopeMiddleware() gin.HandlerFunc {
 		// other Content-Encoding rather than hashing/forwarding a still-encoded body
 		// the downstream handler can't read.
 		if enc != "" && enc != wirecodec.EncodingZstd {
-			rejectConfigEnvelope(c, http.StatusUnsupportedMediaType, "CONFIG_UNSUPPORTED_ENCODING")
+			rejectConfigEnvelope(c, http.StatusUnsupportedMediaType, "CONFIG_UNSUPPORTED_ENCODING", maxBytes)
 			return
 		}
 
@@ -46,29 +58,29 @@ func ConfigEnvelopeMiddleware() gin.HandlerFunc {
 		// (monitor) callers must not reach the decoder.
 		switch c.Request.Method {
 		case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace:
-			rejectConfigEnvelope(c, http.StatusBadRequest, "CONFIG_UNSUPPORTED_METHOD")
+			rejectConfigEnvelope(c, http.StatusBadRequest, "CONFIG_UNSUPPORTED_METHOD", maxBytes)
 			return
 		}
 
-		raw, err := io.ReadAll(io.LimitReader(c.Request.Body, maxDecodedConfigBytes+1))
+		raw, err := io.ReadAll(io.LimitReader(c.Request.Body, int64(maxBytes)+1))
 		if err != nil {
-			rejectConfigEnvelope(c, http.StatusBadRequest, "CONFIG_READ_FAILED")
+			rejectConfigEnvelope(c, http.StatusBadRequest, "CONFIG_READ_FAILED", maxBytes)
 			return
 		}
-		if len(raw) > maxDecodedConfigBytes {
-			rejectConfigEnvelope(c, http.StatusRequestEntityTooLarge, wirecodec.ConfigTooLargeCode)
+		if len(raw) > maxBytes {
+			rejectConfigEnvelope(c, http.StatusRequestEntityTooLarge, wirecodec.ConfigTooLargeCode, maxBytes)
 			return
 		}
 		_ = c.Request.Body.Close()
 
 		if enc == wirecodec.EncodingZstd {
-			decoded, derr := wirecodec.Decompress(raw, maxDecodedConfigBytes)
-			if errors.Is(derr, wirecodec.ErrDecodedTooLarge) {
-				rejectConfigEnvelope(c, http.StatusRequestEntityTooLarge, wirecodec.ConfigTooLargeCode)
+			decoded, derr := wirecodec.Decompress(raw, maxBytes)
+			if errors.Is(derr, wirecodec.ErrDecodedTooLarge) || (derr == nil && len(decoded) > maxBytes) {
+				rejectConfigEnvelope(c, http.StatusRequestEntityTooLarge, wirecodec.ConfigTooLargeCode, maxBytes)
 				return
 			}
 			if derr != nil {
-				rejectConfigEnvelope(c, http.StatusBadRequest, "CONFIG_DECODE_FAILED")
+				rejectConfigEnvelope(c, http.StatusBadRequest, "CONFIG_DECODE_FAILED", maxBytes)
 				return
 			}
 			raw = decoded
@@ -78,7 +90,7 @@ func ConfigEnvelopeMiddleware() gin.HandlerFunc {
 		if sum != "" {
 			got := wirecodec.Sha256Hex(raw)
 			if subtle.ConstantTimeCompare([]byte(got), []byte(sum)) != 1 {
-				rejectConfigEnvelope(c, http.StatusBadRequest, "CONFIG_HASH_MISMATCH")
+				rejectConfigEnvelope(c, http.StatusBadRequest, "CONFIG_HASH_MISMATCH", maxBytes)
 				return
 			}
 		}
@@ -89,11 +101,31 @@ func ConfigEnvelopeMiddleware() gin.HandlerFunc {
 	}
 }
 
-func rejectConfigEnvelope(c *gin.Context, status int, code string) {
+func rejectConfigEnvelope(c *gin.Context, status int, code string, limitBytes int) {
 	failure, _ := wirecodec.LookupConfigError(code, status)
+	if c.GetBool("api_authed") && wirecodec.AcceptsProtobuf(c.GetHeader("Accept")) {
+		env := &nodepb.Envelope{
+			Success: false,
+			Code:    code,
+			Msg:     failure.Message,
+		}
+		if code == wirecodec.ConfigTooLargeCode {
+			env.Obj = &nodepb.Envelope_ConfigTooLarge{
+				ConfigTooLarge: &nodepb.ConfigTooLargeRejection{
+					LimitBytes: int64(limitBytes),
+				},
+			}
+		}
+		if wire, err := proto.Marshal(env); err == nil {
+			c.Writer.Header().Add("Vary", "Accept")
+			c.Data(status, wirecodec.MediaTypeProtobuf, wire)
+			c.Abort()
+			return
+		}
+	}
 	response := gin.H{"success": false, "code": code, "msg": failure.Message}
 	if code == wirecodec.ConfigTooLargeCode {
-		response["limitBytes"] = maxDecodedConfigBytes
+		response["limitBytes"] = limitBytes
 	}
 	c.AbortWithStatusJSON(status, response)
 }
